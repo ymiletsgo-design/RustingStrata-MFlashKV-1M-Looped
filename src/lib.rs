@@ -1,5 +1,7 @@
 pub mod memory;
 pub mod host_attn;
+pub mod mflashkv;
+pub mod loop_adapter;
 pub mod term;
 pub mod calibrate;
 

@@ -620,6 +620,54 @@ pub trait Backend: Send {
     fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
+    /// Compressed int8 QSA indexer pool & selection (33 B/block instead of 512 B/block: 4x smaller VRAM & 4x faster).
+    fn qsa_pool_q8(&self, _ik: u64, _ring: u64, _pool: u64, _w: u64, _step: u64, _t: usize, _n_rot: usize, _base: f32, _eps: f32, _nbs: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA q8 not implemented", self.name())
+    }
+    fn qsa_select_q8(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA q8 not implemented", self.name())
+    }
+    /// Allocate 4 KiB-aligned GPU-mapped pinned host memory returning `(Buf_with_dev_ptr, host_ptr)`. No UVA needed.
+    fn alloc_mapped_pinned(&self, _bytes: usize) -> anyhow::Result<(Buf, *mut u8)> {
+        anyhow::bail!("{}: mapped pinned host memory not implemented", self.name())
+    }
+    /// Store `t` KV tokens at arbitrary physical pool token positions `phys_pos[0..t]`.
+    fn kv_store_paged(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _phys_pos: u64, _hd: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: kv_store_paged not implemented", self.name())
+    }
+    /// MFlashKV decode mailbox post+wait (zero WDDM stall, CUDA-Graph safe), VRAM scatter/gather, and paged prefill.
+    fn mflashkv_post_and_wait(&self, _step: u64, _sel: u64, _d_step_in: u64, _d_sel_in: u64, _nt: usize, _sst: usize, _mb: u64, _seq: u64, _cb_ctx_ptr: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MFlashKV not implemented", self.name())
+    }
+    fn mflashkv_scatter_kv(&self, _d_ctrl: u64, _d_miss_slots: u64, _d_miss_pages: u64, _kc: u64, _vc: u64, _k_blk_bytes: usize, _v_blk_bytes: usize, _pages_per_blk: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MFlashKV not implemented", self.name())
+    }
+    fn mflashkv_gather_kv(&self, _d_slots: u64, _count: usize, _kc: u64, _vc: u64, _d_pages_out: u64, _k_blk_bytes: usize, _v_blk_bytes: usize, _pages_per_blk: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MFlashKV not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_paged_256(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _q_off: usize, _t: usize, _nh: usize, _nkv: usize, _scale: f32, _qm: u64, _mw: usize, _sink: u64, _phys_blocks: u64, _orig_blocks: u64, _n_blocks: usize, _wave_flags: i32, _ml_buf: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: attn_prefill_paged_256 not implemented", self.name())
+    }
+    /// Looped-Qwen4-35B-A3B recurrence bridge kernels (4-stream WorkspaceEntry, CrossPassMixer, LoopCD-Hidden).
+    #[allow(clippy::too_many_arguments)]
+    fn loop_entry_prep(&self, _anchor: u64, _s_prev: u64, _norm_a_w: u64, _norm_s_w: u64, _cat_out: u64, _stats_out: u64, _nt: usize, _d: usize, _hc: usize, _s_hat_rms_match: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: loop_entry_prep not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn loop_entry_apply(&self, _anchor: u64, _cat_in: u64, _delta: u64, _stats_in: u64, _gs_eff: u64, _gm_eff: u64, _out: u64, _nt: usize, _d: usize, _hc: usize, _delta_rms_match: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: loop_entry_apply not implemented", self.name())
+    }
+    fn loop_mixer_norm(&self, _m_prev: u64, _norm_w: u64, _u_out: u64, _nt: usize, _d: usize, _hc: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: loop_mixer_norm not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn loop_mixer_apply(&self, _x_inout: u64, _delta: u64, _one_plus_dk: u64, _gamma: u64, _nt: usize, _d: usize, _hc: usize, _delta_rms_match: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: loop_mixer_apply not implemented", self.name())
+    }
+    fn loop_cd_hidden(&self, _final_inout: u64, _ref_in: u64, _omega: f32, _nt: usize, _d: usize, _hc: usize, _rms_match_streams: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: loop_cd_hidden not implemented", self.name())
+    }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()>;
     /// `norm_gate`, then either returns 0, or also writes o (all heads of a token as one row) quantized as `quant_xq`

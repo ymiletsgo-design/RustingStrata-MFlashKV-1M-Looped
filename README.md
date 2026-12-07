@@ -1,4 +1,15 @@
-# RustingStrata
+# RustingStrata — MFlashKV 1M + Looped-Qwen4 Edition
+
+> **Fork highlight:** Full **1,048,576 (1M) token context + Looped-Qwen4 v2.2 (72 layers)** running natively on an **8 GB RTX 4060 Ti** on Windows 11 with **`2,285+` hot GPU experts (`42.7 tok/s` Turbo 1M / `25–29 tok/s` Looped `T=3`)**.
+>
+> - Technical guide & verified 8 GB RTX 4060 Ti benchmarks: [`docs/MFLASHKV_LOOPED_QWEN4.md`](docs/MFLASHKV_LOOPED_QWEN4.md)
+> - AI Agent Skill (ready to ingest): [`skills/qwen4-1m-looped/SKILL.md`](skills/qwen4-1m-looped/SKILL.md)
+> - Native Windows + CUDA NVMe IOCP backend: [`mflashkv-wincuda/docs/WINDOWS_CUDA.md`](mflashkv-wincuda/docs/WINDOWS_CUDA.md)
+> - TUI launcher (`Base URL`, `Model Name`, clipboard hotkeys, live `--graph`): [`launchers/Qwen4-TUI.ps1`](launchers/Qwen4-TUI.ps1)
+
+---
+
+# RustingStrata (Upstream)
 
 [![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
 

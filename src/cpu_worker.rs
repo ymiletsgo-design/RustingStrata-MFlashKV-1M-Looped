@@ -101,7 +101,11 @@ pub struct CpuWorker {
     pub layout: Mailbox,
     seq: u32,
     layers: Vec<usize>,
-    tx: Option<mpsc::Sender<u32>>,
+    core_start: usize,
+    core_end: usize,
+    base_extra: usize,
+    max_extra: usize,
+    tx: Option<mpsc::Sender<(u32, usize)>>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
@@ -110,13 +114,27 @@ pub struct CpuWorker {
 impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
     pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+        Self::new_with_loop(m, gpu, moe_layers, None)
+    }
+
+    /// Mailboxes with optional extra recurrent-loop slots for `core_start..core_end` across `max_extra` extra passes.
+    pub fn new_with_loop(
+        m: &Model,
+        gpu: &dyn Backend,
+        moe_layers: Vec<usize>,
+        loop_spec: Option<(usize, usize, usize)>,
+    ) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
         let layout = Mailbox::new(c.n_expert_used, c.n_embd);
-        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let base_extra = moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let (core_start, core_end, max_extra) = loop_spec.unwrap_or((0, 0, 0));
+        let core_len = core_end.saturating_sub(core_start);
+        let total_slots = base_extra + max_extra * core_len;
+        let len = layout.stride * total_slots;
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
 
-        let (tx, rx) = mpsc::channel::<u32>();
+        let (tx, rx) = mpsc::channel::<(u32, usize)>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
         let mp = m as *const Model as usize;
@@ -151,9 +169,26 @@ impl CpuWorker {
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
-            while let Ok(seq) = rx.recv() {
-                for &il in &moe_layers {
-                    let b = il * lay.stride;
+            let mut sched: Vec<(usize, usize)> = Vec::new();
+            while let Ok((seq, passes)) = rx.recv() {
+                sched.clear();
+                let extra_p = passes.saturating_sub(1).min(max_extra);
+                if extra_p == 0 || core_len == 0 {
+                    for &il in &moe_layers { sched.push((il, il)); }
+                } else {
+                    for &il in &moe_layers { if il < core_start { sched.push((il, il)); } }
+                    for &il in &moe_layers { if il >= core_start && il < core_end { sched.push((il, il)); } }
+                    for p in 1..=extra_p {
+                        for &il in &moe_layers {
+                            if il >= core_start && il < core_end {
+                                sched.push((base_extra + (p - 1) * core_len + (il - core_start), il));
+                            }
+                        }
+                    }
+                    for &il in &moe_layers { if il >= core_end { sched.push((il, il)); } }
+                }
+                for &(mb_slot, il) in &sched {
+                    let b = mb_slot * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
                     // next token, so it did not wait for this one). Waiting for the old seq would hang.
@@ -233,13 +268,29 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, core_start, core_end, base_extra, max_extra, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+    }
+
+    /// Mailbox slot index for layer `il` on recurrence pass `pass` (`0` = base pass).
+    #[inline]
+    pub fn mb_slot(&self, il: usize, pass: usize) -> usize {
+        if pass == 0 || self.max_extra == 0 || il < self.core_start || il >= self.core_end {
+            il
+        } else {
+            let core_len = self.core_end - self.core_start;
+            self.base_extra + (pass - 1) * core_len + (il - self.core_start)
+        }
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
     pub fn begin(&mut self) -> u32 {
+        self.begin_passes(1)
+    }
+
+    /// Start a new token with `passes` recurrent core passes (`1` = stock, `2..=3` = looped).
+    pub fn begin_passes(&mut self, passes: usize) -> u32 {
         self.seq = self.seq.wrapping_add(1).max(1);
-        let _ = self.tx.as_ref().unwrap().send(self.seq);
+        let _ = self.tx.as_ref().unwrap().send((self.seq, passes));
         self.seq
     }
 

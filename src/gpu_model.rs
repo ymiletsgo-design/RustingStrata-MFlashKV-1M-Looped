@@ -87,7 +87,7 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 /// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer)
 /// and their copy at `save_state`, block scores (rows of `nbs`), decode cell lists (rows of `sst`), prefill masks
 /// (rows of `mw` words).
-struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
+struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize, q8: bool, qsa_rows: usize }
 
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
 const QSA_POOL: usize = 4;
@@ -467,6 +467,14 @@ pub struct GpuModel<'a> {
     m: &'a Model<'a>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
+    /// MFlashKV SSD-backed paged KV cache + Exact-LRU VRAM planner (`--mflashkv` / `STRATA_MFLASHKV=1`).
+    mflashkv: Option<crate::mflashkv::MFlashKvManager>,
+    /// Looped-Qwen4-35B-A3B pure-recurrence bridge + per-pass extra KV/DeltaNet states (`--loop-adapter`).
+    loop_rt: Option<crate::loop_adapter::LoopRuntime>,
+    /// Active recurrence pass count (`1` = stock bit-identical, `2..=max_alloc_passes` = looped).
+    pub loop_passes: usize,
+    /// `loop_passes` at `save_state` (mismatch invalidates cached prefix reuse).
+    saved_loop_passes: usize,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
@@ -811,6 +819,10 @@ impl<'a> GpuModel<'a> {
         } else { ns };
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
+        let qsa_q8 = qsa_on && crate::mflashkv::qsa_q8_enabled();
+        let use_mflashkv = qsa_on && ns == 1 && crate::mflashkv::enabled();
+        let kv_alloc_toks = if use_mflashkv { crate::mflashkv::pool_blocks(ctx) * QSA_POOL } else { kv0 };
+        let qsa_nbs = ctx / QSA_POOL;
 
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
@@ -846,14 +858,14 @@ impl<'a> GpuModel<'a> {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: lt(il, "attn_q_norm.weight")?, kn: lt(il, "attn_k_norm.weight")?, o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv) * 2)).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv) * 2)).collect::<anyhow::Result<_>>()?,
-                    qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
+                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv_alloc_toks * kv) * 2)).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv_alloc_toks * kv) * 2)).collect::<anyhow::Result<_>>()?,
+                    qsa: if qsa_on && (il < c.n_layer || (use_mflashkv && il == c.n_layer)) && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
-                            // Rows of 128 floats per position, as the KV rows (`kv_bufs`): ctx / 4 blocks of 512.
-                            pool: (0..ns).map(|_| gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL)).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
+                            // Rows of 128 floats (or compressed q8: 128 i8 + 4 B scale) per block of 4 positions.
+                            pool: (0..ns).map(|_| if qsa_q8 { gpu.zeros::<u8>(qsa_nbs * (QSA_D + 4)) } else { gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL) }).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
                         })
                     } else { None },
                 }
@@ -1164,10 +1176,138 @@ impl<'a> GpuModel<'a> {
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
+            let qsa_rows = if ctx > 262144 { 32 } else { QSA_ROWS };
             let rows = pf.as_ref().map_or(0, |p| p.chunk.next_multiple_of(64));
-            let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
-            Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
-                           sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
+            let ring_layers = if use_mflashkv { c.n_layer + 1 } else { c.n_layer };
+            let per = |_| gpu.zeros::<f32>(ring_layers * QSA_RING);
+            if qsa_q8 {
+                let mb_q8 = (nbs * (QSA_D + 4) * layers.iter().chain(mtp_head.as_ref().map(|h| &h.layer)).filter(|l| matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. })).count()) as f64 / 1048576.0;
+                crate::say!("QSA index pool: compressed int8+f32 ({:.0} MB for {ctx} ctx, 3.9x smaller than f32)", mb_q8);
+            }
+            Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(qsa_rows.max(TMAX) * nbs)?,
+                           sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw, q8: qsa_q8, qsa_rows })
+        } else { None };
+        let mut loop_rt = if ns == 1 && range.start == 0 && last && c.hc_n > 0 {
+            if let Some(cli) = crate::loop_adapter::cli_loop() {
+                let lcfg = crate::loop_adapter::LoopRuntime::parse_cfg(&cli.path, &cli, c.hc_n, c.n_embd, c.n_layer)?;
+                let max_alloc = cli.passes.max(3).min(lcfg.max_passes);
+                let max_nt = pf.as_ref().map_or(TMAX, |p| p.chunk.max(TMAX));
+                let mut rt = crate::loop_adapter::LoopRuntime::load_weights(&*gpu, &cli.path, lcfg, max_alloc, max_nt)?;
+                let extra_cnt = max_alloc.saturating_sub(1);
+                let mut extra_attn_ord = 0usize;
+                let mut state_bytes = 0usize;
+                let stride_snap = gpu.delta_snap_stride().max(1);
+                for _p in 1..=extra_cnt {
+                    let mut delta_map = HashMap::new();
+                    let mut attn_map = HashMap::new();
+                    for il in rt.cfg.core_start..rt.cfg.core_end {
+                        match c.layers[il] {
+                            LayerKind::Delta => {
+                                let conv = gpu.zeros::<f32>((c.ssm_conv - 1) * channels)?;
+                                let s = gpu.zeros::<f32>(nv * c.ssm_dv() * dk)?;
+                                state_bytes += conv.len() + s.len();
+                                let snap = if nsnap > 0 {
+                                    let sc = gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * channels)?;
+                                    let ss = gpu.zeros::<f32>(nsnap.div_ceil(stride_snap) * c.ssm_d_inner * dk)?;
+                                    let sy = gpu.zeros::<f32>(TMAX * channels)?;
+                                    let sb = gpu.zeros::<f32>(TMAX * nv)?;
+                                    let sg = gpu.zeros::<f32>(TMAX * nv)?;
+                                    state_bytes += sc.len() + ss.len() + sy.len() + sb.len() + sg.len();
+                                    Some((sc, ss, sy, sb, sg))
+                                } else { None };
+                                delta_map.insert(il, crate::loop_adapter::ExtraDeltaState { conv, s, snap, saved: None });
+                            }
+                            LayerKind::Attn => {
+                                let kc = kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv_alloc_toks * kv) * 2)?;
+                                let vc = kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv_alloc_toks * kv) * 2)?;
+                                state_bytes += kc.len() + vc.len();
+                                let qsa_pool = if qsa_on && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
+                                    let b = if qsa_q8 { gpu.zeros::<u8>(qsa_nbs * (QSA_D + 4))? } else { gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL)? };
+                                    state_bytes += b.len();
+                                    Some(b)
+                                } else { None };
+                                let qsa_ring_off = (4 * extra_attn_ord * QSA_RING) as u64;
+                                let mflash_il = (c.n_layer + 1) + extra_attn_ord;
+                                extra_attn_ord += 1;
+                                attn_map.insert(il, crate::loop_adapter::ExtraAttnState { kc, vc, qsa_pool, qsa_ring_off, mflash_il });
+                            }
+                        }
+                    }
+                    rt.extra.push(crate::loop_adapter::ExtraPassState { delta: delta_map, attn: attn_map });
+                }
+                if qsa_on && extra_attn_ord > 0 {
+                    let r = gpu.zeros::<f32>(extra_attn_ord * QSA_RING)?;
+                    let sr = gpu.zeros::<f32>(extra_attn_ord * QSA_RING)?;
+                    state_bytes += r.len() + sr.len();
+                    rt.extra_qsa_ring = Some((r, sr));
+                }
+                rt.bytes_state = state_bytes;
+                crate::say!(
+                    "Looped-Qwen4: loaded {} (L{}..{}, mixers={:?}, default T={}, max T={}, weights {:.1} MB, extra state {:.1} MB, cd_omega={:.2})",
+                    cli.path.file_name().and_then(|s| s.to_str()).unwrap_or("adapter"),
+                    rt.cfg.core_start, rt.cfg.core_end, rt.cfg.mixer_layers,
+                    rt.cfg.default_passes, rt.max_alloc_passes,
+                    rt.bytes_weights as f64 / 1048576.0,
+                    rt.bytes_state as f64 / 1048576.0,
+                    rt.cfg.loop_cd_omega,
+                );
+                Some(rt)
+            } else { None }
+        } else { None };
+        let loop_passes = loop_rt.as_ref().map_or(1, |rt| rt.cfg.default_passes);
+        let mflashkv = if use_mflashkv {
+            let q = qsa.as_ref().unwrap();
+            let mut attn_layers: Vec<usize> = layers.iter().enumerate()
+                .filter_map(|(i, l)| matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. }).then_some(range.start + i))
+                .collect();
+            if mtp_head.as_ref().is_some_and(|h| matches!(&h.layer.mixer, Mixer::Attn { qsa: Some(_), .. })) {
+                attn_layers.push(c.n_layer);
+            }
+            if let Some(rt) = &loop_rt {
+                for ep in &rt.extra {
+                    for il in rt.cfg.core_start..rt.cfg.core_end {
+                        if let Some(st) = ep.attn.get(&il) {
+                            if st.qsa_pool.is_some() {
+                                attn_layers.push(st.mflash_il);
+                            }
+                        }
+                    }
+                }
+            }
+            let max_mf_il = attn_layers.iter().copied().max().unwrap_or(c.n_layer);
+            let k_blk_bytes = gpu.kv_words(QSA_POOL * kv) * 2;
+            let v_blk_bytes = gpu.kv_words_v(QSA_POOL * kv) * 2;
+            let pool_blks = crate::mflashkv::pool_blocks(ctx);
+            let (b_step, h_step) = gpu.alloc_mapped_pinned(8 * TMAX)?;
+            let (b_sel_in, h_sel_in) = gpu.alloc_mapped_pinned(4 * TMAX * q.sst)?;
+            let (b_sel_phys, h_sel_phys) = gpu.alloc_mapped_pinned(4 * TMAX * q.sst)?;
+            let (b_ctrl, h_ctrl) = gpu.alloc_mapped_pinned(256)?;
+            let (b_mb, h_mb) = gpu.alloc_mapped_pinned(256)?;
+            let b_seq = gpu.zeros::<u32>(16)?;
+            let (b_ms, h_ms) = gpu.alloc_mapped_pinned(4 * crate::mflashkv::MAX_STAGE_PAGES)?;
+            let (b_pages, h_pages) = gpu.alloc_mapped_pinned(crate::mflashkv::MAX_STAGE_PAGES * crate::mflashkv::PAGE_BYTES)?;
+            let pf_cap = pool_blks.max(16384);
+            let (b_pf_phys, h_pf_phys) = gpu.alloc_mapped_pinned(4 * pf_cap)?;
+            let (b_pf_orig, h_pf_orig) = gpu.alloc_mapped_pinned(4 * pf_cap)?;
+            let (b_pf_mask, h_pf_mask) = gpu.alloc_mapped_pinned(4 * chunk.max(512) * pf_cap.div_ceil(32))?;
+            let (b_pf_wpos, h_pf_wpos) = gpu.alloc_mapped_pinned(4 * chunk.max(4096))?;
+            let stage = crate::mflashkv::StageBufs {
+                step_in_h: h_step as *mut i32, step_in_d: b_step.addr(),
+                sel_in_h: h_sel_in as *mut i32, sel_in_d: b_sel_in.addr(),
+                sel_phys_h: h_sel_phys as *mut i32, sel_phys_d: b_sel_phys.addr(),
+                ctrl_h: h_ctrl as *mut i32, ctrl_d: b_ctrl.addr(),
+                mb_h: h_mb as *mut u32, mb_d: b_mb.addr(),
+                seq_d: b_seq.addr(),
+                miss_slots_h: h_ms as *mut i32, miss_slots_d: b_ms.addr(),
+                pages_h: h_pages, pages_d: b_pages.addr(),
+                pf_phys_h: h_pf_phys as *mut i32, pf_phys_d: b_pf_phys.addr(),
+                pf_orig_h: h_pf_orig as *mut i32, pf_orig_d: b_pf_orig.addr(),
+                pf_mask_h: h_pf_mask as *mut u32, pf_mask_d: b_pf_mask.addr(),
+                pf_write_pos_h: h_pf_wpos as *mut i32, pf_write_pos_d: b_pf_wpos.addr(),
+                sst: q.sst, tmax: TMAX,
+                _keep: vec![b_step, b_sel_in, b_sel_phys, b_ctrl, b_mb, b_seq, b_ms, b_pages, b_pf_phys, b_pf_orig, b_pf_mask, b_pf_wpos],
+            };
+            Some(crate::mflashkv::MFlashKvManager::new(&attn_layers, max_mf_il, ctx, k_blk_bytes, v_blk_bytes, q.sst, TMAX, stage)?)
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
@@ -1258,7 +1398,8 @@ impl<'a> GpuModel<'a> {
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        let loop_worker_spec = loop_rt.as_ref().map(|rt| (rt.cfg.core_start, rt.cfg.core_end, rt.max_alloc_passes.saturating_sub(1)));
+        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new_with_loop(m, &*gpu, moe_layers, loop_worker_spec)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
@@ -1268,10 +1409,14 @@ impl<'a> GpuModel<'a> {
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
+        let kv_log_toks = kv_alloc_toks;
+        let kv_log_layers = c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()
+            + usize::from(use_mflashkv && mtp_head.is_some());
         crate::say!(
-            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
-            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv_log_toks} tokens{}{}{}, prefill {:.0} MB){}",
+            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv_log_toks * kv) + gpu.kv_words_v(kv_log_toks * kv)) * 2 * kv_log_layers),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
+            if use_mflashkv { format!(" resident / {ctx} on MFlashKV SSD") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             cache.as_ref().map_or(String::new(), |x| format!(", {} of {} experts on the GPU in {:.0} MB", x.resident_count(), x.total_experts(), mb(x.slot_bytes_total()))),
         );
@@ -1290,8 +1435,23 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
+        let _ = &mut loop_rt;
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, mflashkv, loop_rt, loop_passes, saved_loop_passes: loop_passes })
+    }
+
+    pub fn active_loop_passes(&self) -> usize {
+        if self.loop_rt.is_some() { self.loop_passes.max(1) } else { 1 }
+    }
+
+    pub fn max_loop_passes(&self) -> usize {
+        self.loop_rt.as_ref().map_or(1, |rt| rt.max_alloc_passes)
+    }
+
+    pub fn set_loop_passes(&mut self, passes: usize) {
+        if let Some(rt) = &self.loop_rt {
+            self.loop_passes = passes.clamp(1, rt.max_alloc_passes);
+        }
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1329,6 +1489,22 @@ impl<'a> GpuModel<'a> {
                 Mixer::Attn { .. } => {}
             }
         }
+        if let Some(rt) = &self.loop_rt {
+            for ep in &rt.extra {
+                for st in ep.delta.values() {
+                    self.gpu.memset(&st.conv)?;
+                    self.gpu.memset(&st.s)?;
+                }
+                for st in ep.attn.values() {
+                    self.gpu.memset(&st.kc)?;
+                    self.gpu.memset(&st.vc)?;
+                }
+            }
+            if let Some((r, _)) = &rt.extra_qsa_ring {
+                self.gpu.memset(r)?;
+            }
+        }
+        if let Some(mf) = &self.mflashkv { mf.reset(); }
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
@@ -1837,6 +2013,7 @@ impl<'a> GpuModel<'a> {
     /// Save the DeltaNet and conv states (KV needs no copy: rewinding `pos` is enough).
     pub fn save_state(&mut self) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
+        self.mflashkv_flush_dirty(true)?;
         let g = &self.gpu;
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
         let mut it = self.saved.iter();
@@ -1854,6 +2031,22 @@ impl<'a> GpuModel<'a> {
         }
         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(r, 0, sr, 0, r.len())?; }
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
+        if let Some(rt) = self.loop_rt.as_mut() {
+            for ep in &mut rt.extra {
+                for st in ep.delta.values_mut() {
+                    if st.saved.is_none() {
+                        st.saved = Some((g.alloc(st.conv.len())?, g.alloc(st.s.len())?));
+                    }
+                    let (bc, bs) = st.saved.as_ref().unwrap();
+                    g.dtod(&st.conv, 0, bc, 0, st.conv.len())?;
+                    g.dtod(&st.s, 0, bs, 0, st.s.len())?;
+                }
+            }
+            if let Some((r, sr)) = &rt.extra_qsa_ring {
+                g.dtod(r, 0, sr, 0, r.len())?;
+            }
+        }
+        self.saved_loop_passes = self.active_loop_passes();
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
         self.saved_ids.clear();
@@ -1905,6 +2098,7 @@ impl<'a> GpuModel<'a> {
 
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
+        if self.mflashkv.is_some() { return Ok(None); }
         let n = self.saved_ids.len();
         if n == 0 { return Ok(None) }
         let mut size = 0;
@@ -2237,6 +2431,7 @@ impl<'a> GpuModel<'a> {
             let cp_tok = ((keep - 1) / stride) * stride;
             let cp_slot = cp_tok / stride;
             let rem = (keep - 1) - cp_tok;
+            let passes = self.active_loop_passes();
             let mut do_rollback = || -> anyhow::Result<()> {
                 g.batch(&mut || {
                     for l in &self.layers {
@@ -2246,6 +2441,21 @@ impl<'a> GpuModel<'a> {
                             let (nc, ns) = (conv.len(), s.len());
                             g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
                             g.dtod(ss, cp_slot * ns, s, 0, ns)?;
+                        }
+                    }
+                    if passes > 1 {
+                        if let Some(rt) = &self.loop_rt {
+                            for p in 0..(passes - 1).min(rt.extra.len()) {
+                                for il in rt.cfg.core_start..rt.cfg.core_end {
+                                    if let Some(st) = rt.extra[p].delta.get(&il) {
+                                        if let Some((sc, ss, ..)) = &st.snap {
+                                            let (nc, ns) = (st.conv.len(), st.s.len());
+                                            g.dtod(sc, (keep - 1) * nc, &st.conv, 0, nc)?;
+                                            g.dtod(ss, cp_slot * ns, &st.s, 0, ns)?;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -2263,19 +2473,38 @@ impl<'a> GpuModel<'a> {
                                 )?;
                             }
                         }
+                        if passes > 1 {
+                            if let Some(rt) = &self.loop_rt {
+                                for p in 0..(passes - 1).min(rt.extra.len()) {
+                                    for il in rt.cfg.core_start..rt.cfg.core_end {
+                                        if let (Some(st), Mixer::Delta { dt_bias, a, .. }) = (rt.extra[p].delta.get(&il), &self.layers[il - self.first].mixer) {
+                                            if let Some((_, _, y_s, b_s, g_s)) = &st.snap {
+                                                g.deltanet(
+                                                    y_s.addr() + 4 * (t0 * channels) as u64, st.s.addr(),
+                                                    b_s.addr() + 4 * (t0 * nv) as u64, g_s.addr() + 4 * (t0 * nv) as u64,
+                                                    dt_bias.ptr, a.ptr, 0,
+                                                    nk, nv, c.k_interleave, dk, dv, scale, rem, channels, 0, 0,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Ok(())
                     })?;
                 }
                 Ok(())
             };
             if self.m.loras.is_empty() {
-                let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
+                let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24) | ((passes as u64) << 32);
                 g.graph(key, &mut do_rollback)?;
             } else {
                 do_rollback()?;
             }
         }
         self.pos = start + keep;
+        if let Some(mf) = &self.mflashkv { mf.truncate_after(self.pos); }
         if let Some(n) = self.next.as_mut() { n.rollback(start, keep)?; }
         Ok(())
     }
@@ -2315,8 +2544,22 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.pos = self.saved_pos;
+        if let Some(mf) = &self.mflashkv { mf.truncate_after(self.pos); }
         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(sr, 0, r, 0, r.len())?; }
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(sr, 0, r, 0, r.len())?; }
+        if let Some(rt) = &self.loop_rt {
+            for ep in &rt.extra {
+                for st in ep.delta.values() {
+                    if let Some((bc, bs)) = &st.saved {
+                        g.dtod(bc, 0, &st.conv, 0, st.conv.len())?;
+                        g.dtod(bs, 0, &st.s, 0, st.s.len())?;
+                    }
+                }
+            }
+            if let Some((r, sr)) = &rt.extra_qsa_ring {
+                g.dtod(sr, 0, r, 0, r.len())?;
+            }
+        }
         self.ple_prev = self.saved_ple_prev;
         // The draft head's entries before the saved position are still the ones its prompt fill wrote (see `mtp_synced`).
         if let Some(h) = self.mtp.as_mut() {
@@ -2343,9 +2586,10 @@ impl<'a> GpuModel<'a> {
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
         if self.m.loras.is_empty() {
-            // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
+            // The RoPE path (fused, offset positions, M-RoPE) and loop pass count are part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 };
-            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
+            let lp = self.active_loop_passes() as u64;
+            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | lp << 52, &mut || self.forward(nt, gq, None))
         } else { self.forward(nt, gq, None) }
     }
 
@@ -2362,12 +2606,56 @@ impl<'a> GpuModel<'a> {
         let mut res = 0;
         // Nothing reads the stacks between layers but the next layer (no EAGLE features, no DFlash taps, no resume).
         self.hc_defer.set(c.hc_n > 0 && from.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none()));
-        let flush = || -> anyhow::Result<()> {
-            self.hc_defer.set(false);
+        let flush_pend = || -> anyhow::Result<()> {
             let pend = self.hc_pend.take();
             if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
             Ok(())
         };
+        let flush = || -> anyhow::Result<()> {
+            self.hc_defer.set(false);
+            flush_pend()
+        };
+        let t_passes = if from.is_none() { self.active_loop_passes() } else { 1 };
+        if t_passes > 1 && let Some(rt) = &self.loop_rt {
+            let x_bytes = 4 * nt * c.hc_n * ne;
+            let (cs, ce) = (rt.cfg.core_start, rt.cfg.core_end);
+            // 1. Prelude `0..core_start`
+            for il in 0..cs {
+                res = self.layer_pass(il, &self.layers[il], 0, x, step, self.worker.as_ref(), nt, res, gq, false)?;
+            }
+            flush_pend()?;
+            g.dtod(&self.x, 0, &rt.anchor, 0, x_bytes)?;
+            // 2. Core Pass 0 `core_start..core_end`
+            for il in cs..ce {
+                res = self.layer_pass(il, &self.layers[il], 0, x, step, self.worker.as_ref(), nt, res, gq, false)?;
+            }
+            flush_pend()?;
+            g.dtod(&self.x, 0, &rt.s_prev, 0, x_bytes)?;
+            if let Some(s0) = &rt.s_0 {
+                g.dtod(&self.x, 0, s0, 0, x_bytes)?;
+            }
+            // 3. Extra Recurrent Passes `1..t_passes`
+            for pass in 1..t_passes {
+                rt.run_workspace_entry(&**g, rt.anchor.addr(), rt.s_prev.addr(), x, nt, pass, t_passes, false)?;
+                for il in cs..ce {
+                    if rt.mixers.contains_key(&il) {
+                        flush_pend()?;
+                        rt.run_mixer(&**g, il, x, rt.s_prev.addr(), nt, pass, t_passes, false)?;
+                    }
+                    res = self.layer_pass(il, &self.layers[il], pass, x, step, self.worker.as_ref(), nt, res, gq, false)?;
+                }
+                flush_pend()?;
+                if pass + 1 < t_passes {
+                    g.dtod(&self.x, 0, &rt.s_prev, 0, x_bytes)?;
+                }
+            }
+            // 4. Optional LoopCD-Hidden before Coda
+            rt.run_loop_cd(&**g, x, nt)?;
+            // 5. Coda `core_end..n_layer`
+            for il in ce..self.layers.len() {
+                res = self.layer_pass(il, &self.layers[il], 0, x, step, self.worker.as_ref(), nt, res, gq, false)?;
+            }
+        } else {
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
             if from != Some(il) {
@@ -2405,6 +2693,7 @@ impl<'a> GpuModel<'a> {
                     })?;
                 }
             }
+        }
         }
         flush()?;
         if self.next.is_some() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
@@ -3516,6 +3805,11 @@ impl<'a> GpuModel<'a> {
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
     /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`).
     fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
+        self.layer_pass(il, l, 0, x, step, worker, nt, res, gq, resume)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_pass(&self, il: usize, l: &Layer, pass: usize, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -3586,9 +3880,13 @@ impl<'a> GpuModel<'a> {
             rot_h()?;
             match &l.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
+                    let extra_d = if pass > 0 { self.loop_rt.as_ref().and_then(|rt| rt.extra.get(pass - 1)?.delta.get(&il)) } else { None };
+                    let conv_cur = extra_d.map_or(&conv[self.cur], |st| &st.conv);
+                    let s_cur = extra_d.map_or(&s[self.cur], |st| &st.s);
+                    let snap_cur = extra_d.map_or(snap.as_ref(), |st| st.snap.as_ref());
                     // Every allocated snapshot, not `self.k` of them: the count is baked into the captured graph.
-                    let (sc, ss, ns, y_sv, b_sv, g_sv) = snap.as_ref().map_or((0, 0, 0, 0, 0, 0), |(c_b, s_b, y_b, b_b, g_b)| {
-                        (c_b.addr(), s_b.addr(), s_b.len() / s[self.cur].len(), y_b.addr(), b_b.addr(), g_b.addr())
+                    let (sc, ss, ns, y_sv, b_sv, g_sv) = snap_cur.map_or((0, 0, 0, 0, 0, 0), |(c_b, s_b, y_b, b_b, g_b)| {
+                        (c_b.addr(), s_b.addr(), s_b.len() / s_cur.len(), y_b.addr(), b_b.addr(), g_b.addr())
                     });
                     let rows = !self.rows.is_empty();
                     let save_snap = nt > 1 && !rows && ns > 0;
@@ -3600,9 +3898,9 @@ impl<'a> GpuModel<'a> {
                         g.prequant_gemm_x(gate, nt, p("h"), ne)?;
                         // conv_seq is two dependent passes on Vulkan (the second overwrites the state the first reads), and
                         // a batch has no barrier between its dispatches: it runs before the batch, conv_silu inside it.
-                        if nt > 1 { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
+                        if nt > 1 { g.conv_seq(p("qkv"), conv_cur.addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
-                            if nt == 1 { g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?; }
+                            if nt == 1 { g.conv_silu(p("qkv"), conv_cur.addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?; }
                             g.gemm_dense(gate, nt, p("h"), ne, p("z"), c.ssm_d_inner, crate::backend::SAME_X)?;
                             g.gemm_dense(beta, nt, p("h"), ne, b_dst, nv, crate::backend::SAME_X)?;
                             g.gemm_dense(alpha, nt, p("h"), ne, g_dst, nv, crate::backend::SAME_X)
@@ -3612,14 +3910,14 @@ impl<'a> GpuModel<'a> {
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
                         // conv_seq stays out of the batch (see above).
-                        if nt > 1 && !rows { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
+                        if nt > 1 && !rows { g.conv_seq(p("qkv"), conv_cur.addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
                             if rows {
                                 for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                     g.conv_silu(at("qkv", r, channels), conv[sl].addr(), conv_w.ptr, at("y", r, channels), channels, c.ssm_conv, nn, eps)?;
                                 }
                             } else if nt == 1 {
-                                g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
+                                g.conv_silu(p("qkv"), conv_cur.addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
                             }
                             mv(gate, "h", ne, "z", c.ssm_d_inner)?;
                             if dense.is_some() {
@@ -3640,7 +3938,7 @@ impl<'a> GpuModel<'a> {
                             Ok(())
                         })?;
                     } else {
-                        g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, ns, g.delta_snap_stride())?;
+                        g.deltanet_strided(y_dst, s_cur.addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, ns, g.delta_snap_stride())?;
                     }
                     if vg && c.ssm_d_inner % 64 == 0 {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
@@ -3724,9 +4022,81 @@ impl<'a> GpuModel<'a> {
                         }
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
+                    let extra_a = if pass > 0 { self.loop_rt.as_ref().and_then(|rt| rt.extra.get(pass - 1)?.attn.get(&il)) } else { None };
+                    let kc_cur = extra_a.map_or(&kc[self.cur], |st| &st.kc);
+                    let vc_cur = extra_a.map_or(&vc[self.cur], |st| &st.vc);
+                    let mf_il = extra_a.map_or(il, |st| st.mflash_il);
+                    let qsa_ring_addr = |a: &Qsa, b: &QsaBufs| -> u64 {
+                        if let (Some(st), Some(rt)) = (extra_a, self.loop_rt.as_ref()) {
+                            rt.extra_qsa_ring.as_ref().unwrap().0.addr() + st.qsa_ring_off
+                        } else {
+                            b.ring[self.cur].addr() + a.ring
+                        }
+                    };
+                    let qsa_pool_addr = |a: &Qsa| -> u64 {
+                        if let Some(st) = extra_a {
+                            st.qsa_pool.as_ref().unwrap().addr()
+                        } else {
+                            a.pool[self.cur].addr()
+                        }
+                    };
+                    let mf_active = self.mflashkv.as_ref().zip(qsa.as_ref()).zip(self.qsa.as_ref())
+                        .and_then(|((mf, a), b)| mf.decode_cb_ptr(mf_il, nt, b.top).map(|cb| (mf, a, b, cb)));
+                    if let Some((mf, a, b, cb_ptr)) = mf_active {
+                        g.batch(&mut || {
+                            g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
+                            g.rms_norm(p("kraw"), hd, kn.ptr, p("k"), hd, hd, nt * nkv, eps)?;
+                            Ok(())
+                        })?;
+                        let rope_pos = if self.mrope { self.mrope_buf.addr() } else if self.rope_offset != 0 { rope } else { step };
+                        if use_rope {
+                            g.batch(&mut || {
+                                if let (true, Some(sec)) = (self.mrope, c.mrope_sections) {
+                                    g.rope_mrope(p("q"), hd, nt * nh, nh, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?;
+                                    return g.rope_mrope(p("k"), hd, nt * nkv, nkv, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec);
+                                }
+                                g.rope_neox(p("q"), hd, nt * nh, nh, c.n_rot, rope_pos, c.rope_base)?;
+                                g.rope_neox(p("k"), hd, nt * nkv, nkv, c.n_rot, rope_pos, c.rope_base)?;
+                                Ok(())
+                            })?;
+                        }
+                        mv2(&a.qp, &a.kp, "iq", "ik")?;
+                        let r_addr = qsa_ring_addr(a, b);
+                        let p_addr = qsa_pool_addr(a);
+                        if b.q8 {
+                            g.qsa_pool_q8(p("ik"), r_addr, p_addr, a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, b.nbs)?;
+                        } else {
+                            g.qsa_pool(p("ik"), r_addr, p_addr, a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
+                        }
+                        g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
+                        match (self.mrope, c.mrope_sections) {
+                            (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
+                            _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, rope_pos, c.rope_base)?,
+                        }
+                        if b.q8 {
+                            g.qsa_select_q8(p("iqn"), p_addr, b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                        } else {
+                            g.qsa_select(p("iqn"), p_addr, b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                        }
+                        // MFlashKV lock-free mailbox decode pipeline (zero WDDM stall, CUDA-Graph safe):
+                        // GPU posts logical sel -> spinning host thread runs LRU + NVMe IOCP -> GPU scatters misses -> paged store -> VRAM attn!
+                        g.mflashkv_post_and_wait(step, b.sel.addr(), mf.stage.step_in_d, mf.stage.sel_in_d, nt, b.sst, mf.stage.mb_d, mf.stage.seq_d, cb_ptr)?;
+                        g.mflashkv_scatter_kv(mf.stage.ctrl_d, mf.stage.miss_slots_d, mf.stage.pages_d, kc_cur.addr(), vc_cur.addr(), mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+                        g.kv_store_paged(p("k"), p("v"), kc_cur.addr(), vc_cur.addr(), kv, nt, mf.stage.ctrl_d + 4, hd)?;
+                        let out_gemm = vg && (nh * hd) % 64 == 0;
+                        let aq = g.attn_decode_q(p("q"), kc_cur.addr(), vc_cur.addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                                                 1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, mf.stage.sel_phys_d, b.sst, sink_addr, win)?;
+                        if out_gemm {
+                            g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
+                        } else if aq != 0 {
+                            g.gemvq(o, p("att"), nh * hd, aq, p("mix"), ne, nt)?;
+                        } else {
+                            mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
+                        }
+                    } else {
                     if use_rope && self.rope_offset == 0 && !self.mrope {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
-                                                           hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
+                                                           hd, eps, c.n_rot, step, c.rope_base, p("v"), kc_cur.addr(), vc_cur.addr()))?;
                     } else {
                         g.batch(&mut || {
                             g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
@@ -3746,27 +4116,37 @@ impl<'a> GpuModel<'a> {
                                 Ok(())
                             })?;
                         }
-                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                        g.kv_store(p("k"), p("v"), kc_cur.addr(), vc_cur.addr(), kv, nt, step, hd)?;
                     }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
-                            g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
+                            let r_addr = qsa_ring_addr(a, b);
+                            let p_addr = qsa_pool_addr(a);
+                            if b.q8 {
+                                g.qsa_pool_q8(p("ik"), r_addr, p_addr, a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, b.nbs)?;
+                            } else {
+                                g.qsa_pool(p("ik"), r_addr, p_addr, a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
+                            }
                             g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
                             // An image row's query turns by its M-RoPE positions, as in attention.
                             match (self.mrope, c.mrope_sections) {
                                 (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
                                 _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
                             }
-                            g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                            if b.q8 {
+                                g.qsa_select_q8(p("iqn"), p_addr, b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                            } else {
+                                g.qsa_select(p("iqn"), p_addr, b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                            }
                             (b.sel.addr(), b.sst)
                         }
                         _ => (0, 0),
                     };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
-                    let host = sel == 0 && sink_addr == 0 && win == 0 && crate::host_attn::on_host(il)
-                        && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
-                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                    let host = sel == 0 && sink_addr == 0 && win == 0 && pass == 0 && crate::host_attn::on_host(il)
+                        && g.attn_host(p("q"), kc_cur.addr(), vc_cur.addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
+                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc_cur.addr(), vc_cur.addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
@@ -3774,6 +4154,7 @@ impl<'a> GpuModel<'a> {
                         g.gemvq(o, p("att"), nh * hd, aq, p("mix"), ne, nt)?;
                     } else {
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
+                    }
                     }
                     }
                 }
@@ -3849,7 +4230,8 @@ impl<'a> GpuModel<'a> {
                     let fast = cache.fully_resident() && g.moe_mailbox_optional();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
-                    let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
+                    let mb_slot = w.mb_slot(il, pass);
+                    let mb = if fast { 0 } else { w.dev + (4 * mb_slot * w.layout.stride) as u64 };
                     if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
                     // The previous token's routing of this layer, for the next token's prefetch (R3a).
                     let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
@@ -3973,7 +4355,8 @@ impl<'a> GpuModel<'a> {
     /// The worker sequence number to publish in `step_buf`: 0 on the fast path, where the GPU asks the worker nothing.
     fn begin_seq(&mut self) -> u32 {
         let fast = self.expert_fast_path();
-        match self.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 }
+        let passes = self.active_loop_passes();
+        match self.worker.as_mut() { Some(w) if !fast => w.begin_passes(passes), _ => 0 }
     }
 
     /// Bytes of routed-expert weights one decode token reads from this part (0: no expert cache).
@@ -4080,11 +4463,279 @@ impl<'a> GpuModel<'a> {
             df.pend_ctx = nt;
         }
         self.after_experts(nt, self.pos)?;
+        if self.mflashkv.is_some() && (self.pos % 32 < nt || self.pos < 8) {
+            self.mflashkv_flush_dirty(false)?;
+        }
         if let Some(n) = self.next.as_mut() {
             n.adapt_every = self.adapt_every;
             n.adapt_swaps = self.adapt_swaps;
             n.keep_decode_set = self.keep_decode_set;
             n.after_forward(nt)?;
+        }
+        Ok(())
+    }
+
+    /// Flush dirty MFlashKV VRAM blocks to NVMe SSD asynchronously (zero decode stall!).
+    pub(super) fn mflashkv_flush_dirty(&self, flush_partial: bool) -> anyhow::Result<()> {
+        let Some(mf) = &self.mflashkv else { return Ok(()); };
+        let g = &self.gpu;
+        let max_blks = crate::mflashkv::MAX_STAGE_PAGES / mf.pages_per_blk as usize;
+        let mut targets: Vec<(usize, u64, u64)> = Vec::new();
+        for (il, ly) in self.layers.iter().enumerate().map(|(i, l)| (self.first + i, l))
+            .chain(self.mtp.as_ref().map(|h| (self.m.cfg.n_layer, &h.layer)))
+        {
+            if let Mixer::Attn { kc, vc, .. } = &ly.mixer {
+                targets.push((il, kc[self.cur].addr(), vc[self.cur].addr()));
+            }
+        }
+        if let Some(rt) = &self.loop_rt {
+            for ep in &rt.extra {
+                for st in ep.attn.values() {
+                    targets.push((st.mflash_il, st.kc.addr(), st.vc.addr()));
+                }
+            }
+        }
+        for (il, kc_addr, vc_addr) in targets {
+            let Some(lp_arc) = mf.layer_for(il) else { continue; };
+            let dirty = {
+                let mut lp = lp_arc.lock().unwrap();
+                if !lp.has_dirty() { continue; }
+                let all = lp.take_dirty_for_flush();
+                if !flush_partial && all.len() < 4 {
+                    // Re-queue if just 1-3 blocks and not forced, so we coalesce nicely every ~32 tokens.
+                    for (b, s) in all { lp.mark_written(b as usize, s); }
+                    continue;
+                }
+                all
+            };
+            for chunk in dirty.chunks(max_blks) {
+                let slots_h = unsafe { std::slice::from_raw_parts_mut(mf.stage.miss_slots_h, chunk.len()) };
+                let mut page_ids = Vec::with_capacity(chunk.len() * mf.pages_per_blk as usize);
+                {
+                    let mut lp = lp_arc.lock().unwrap();
+                    for (i, &(b, s)) in chunk.iter().enumerate() {
+                        slots_h[i] = s;
+                        for part in 0..mf.pages_per_blk {
+                            page_ids.push(lp.ssd_page_of(b as usize, part));
+                        }
+                    }
+                    lp.ssd_writes += chunk.len() as u64;
+                }
+                g.mflashkv_gather_kv(mf.stage.miss_slots_d, chunk.len(), kc_addr, vc_addr, mf.stage.pages_d, mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+                g.sync()?;
+                let rc = mf.ssd.write_pages_async(&page_ids, mf.stage.pages_h);
+                anyhow::ensure!(rc == 0, "MFlashKV async write failed rc={rc} on layer {il}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Prefill store for MFlashKV: maps `t` tokens into the VRAM LRU pool, runs `kv_store_paged`, and
+    /// writes the newly populated blocks to NVMe SSD asynchronously in one coalesced batch.
+    pub(super) fn mflashkv_prefill_store(
+        &self, il: usize, cur_pos: usize, t: usize, kk: u64, vv: u64, kc: &Buf, vc: &Buf, kv: usize, hd: usize,
+    ) -> anyhow::Result<()> {
+        let mf = self.mflashkv.as_ref().unwrap();
+        let g = &self.gpu;
+        let lp_arc = mf.layer_for(il).ok_or_else(|| anyhow::anyhow!("MFlashKV: missing layer {il}"))?;
+        let wpos_h = unsafe { std::slice::from_raw_parts_mut(mf.stage.pf_write_pos_h, t) };
+        let mut written_blocks: Vec<(u32, i32)> = Vec::with_capacity(t / QSA_POOL + 2);
+        let mut reload_first: Option<(u64, i32)> = None;
+        {
+            let mut lp = lp_arc.lock().unwrap();
+            lp.begin_step();
+            let mut last_b = usize::MAX;
+            for i in 0..t {
+                let p = cur_pos + i;
+                let b = p / QSA_POOL;
+                let rem = p % QSA_POOL;
+                let overwrite_full = rem == 0 || i > 0;
+                let (slot, need_read) = lp.map_block(b, overwrite_full);
+                if need_read && i == 0 {
+                    reload_first = Some((b as u64, slot));
+                }
+                wpos_h[i] = slot * (QSA_POOL as i32) + (rem as i32);
+                if b != last_b {
+                    last_b = b;
+                    written_blocks.push((b as u32, slot));
+                }
+            }
+        }
+        if let Some((b0, slot0)) = reload_first {
+            let page_ids: Vec<u64> = {
+                let lp = lp_arc.lock().unwrap();
+                (0..mf.pages_per_blk).map(|part| lp.ssd_page_of(b0 as usize, part)).collect()
+            };
+            let rc = mf.ssd.read_pages(&page_ids, mf.stage.pages_h);
+            anyhow::ensure!(rc == 0, "MFlashKV prefill partial-block reload failed rc={rc}");
+            unsafe {
+                *mf.stage.ctrl_h = 1;
+                *mf.stage.miss_slots_h = slot0;
+            }
+            g.mflashkv_scatter_kv(mf.stage.ctrl_d, mf.stage.miss_slots_d, mf.stage.pages_d, kc.addr(), vc.addr(), mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+        }
+        g.kv_store_paged(kk, vv, kc.addr(), vc.addr(), kv, t, mf.stage.pf_write_pos_d, hd)?;
+        // Coalesced async SSD write of all newly written QSA blocks in this prefill chunk!
+        let max_blks = crate::mflashkv::MAX_STAGE_PAGES / mf.pages_per_blk as usize;
+        for chunk in written_blocks.chunks(max_blks) {
+            let slots_h = unsafe { std::slice::from_raw_parts_mut(mf.stage.miss_slots_h, chunk.len()) };
+            let mut page_ids = Vec::with_capacity(chunk.len() * mf.pages_per_blk as usize);
+            {
+                let mut lp = lp_arc.lock().unwrap();
+                for (i, &(b, s)) in chunk.iter().enumerate() {
+                    slots_h[i] = s;
+                    lp.mark_on_ssd(b as usize);
+                    for part in 0..mf.pages_per_blk {
+                        page_ids.push(lp.ssd_page_of(b as usize, part));
+                    }
+                }
+                lp.ssd_writes += chunk.len() as u64;
+            }
+            g.mflashkv_gather_kv(mf.stage.miss_slots_d, chunk.len(), kc.addr(), vc.addr(), mf.stage.pages_d, mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+            g.sync()?;
+            let rc = mf.ssd.write_pages_async(&page_ids, mf.stage.pages_h);
+            anyhow::ensure!(rc == 0, "MFlashKV prefill async write failed rc={rc}");
+        }
+        Ok(())
+    }
+
+    /// Paged sparse prefill attention backed by MFlashKV SSD + VRAM LRU pool.
+    /// Uses multi-wave KV online-softmax (`attn_prefill_paged_256` with `ml_buf`) so arbitrarily large
+    /// chunk unions stream through the VRAM pool with EVERY SSD block read AT MOST ONCE (zero thrashing!).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mflashkv_prefill_attn(
+        &self, il: usize, cur_pos: usize, t: usize, q: u64, kc: &Buf, vc: &Buf, qg: u64, out: u64,
+        step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, mask_buf: Option<(&Buf, usize)>,
+        sink_addr: u64, ml_buf: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 256, "MFlashKV paged prefill currently targets head_dim 256 (got {hd})");
+        let mf = self.mflashkv.as_ref().unwrap();
+        let g = &self.gpu;
+        let lp_arc = mf.layer_for(il).ok_or_else(|| anyhow::anyhow!("MFlashKV: missing layer {il}"))?;
+        let max_miss_wave = crate::mflashkv::MAX_STAGE_PAGES / mf.pages_per_blk as usize;
+
+        let run_kv_wave = |wave_blks: &[u32], row_masks: Option<(&[u32], usize)>, wave_flags: i32| -> anyhow::Result<()> {
+            let n_blks = wave_blks.len();
+            if n_blks == 0 { return Ok(()); }
+            let mut phys_slots = Vec::with_capacity(n_blks);
+            let mut misses: Vec<(usize, i32)> = Vec::new();
+            {
+                let mut lp = lp_arc.lock().unwrap();
+                lp.begin_step();
+                for &b in wave_blks {
+                    let (slot, need_read) = lp.map_block(b as usize, false);
+                    phys_slots.push(slot);
+                    if need_read {
+                        misses.push((b as usize, slot));
+                    }
+                }
+            }
+            // Fetch any cache misses from NVMe SSD in coalesced waves into VRAM pool slots.
+            for wave in misses.chunks(max_miss_wave) {
+                let slots_h = unsafe { std::slice::from_raw_parts_mut(mf.stage.miss_slots_h, wave.len()) };
+                let mut page_ids = Vec::with_capacity(wave.len() * mf.pages_per_blk as usize);
+                {
+                    let mut lp = lp_arc.lock().unwrap();
+                    for (i, &(b, s)) in wave.iter().enumerate() {
+                        slots_h[i] = s;
+                        for part in 0..mf.pages_per_blk {
+                            page_ids.push(lp.ssd_page_of(b, part));
+                        }
+                    }
+                    lp.ssd_reads += wave.len() as u64;
+                }
+                let rc = mf.ssd.read_pages(&page_ids, mf.stage.pages_h);
+                anyhow::ensure!(rc == 0, "MFlashKV prefill read_pages failed rc={rc} on layer {il}");
+                unsafe { *mf.stage.ctrl_h = wave.len() as i32; }
+                g.mflashkv_scatter_kv(mf.stage.ctrl_d, mf.stage.miss_slots_d, mf.stage.pages_d, kc.addr(), vc.addr(), mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+                g.sync()?;
+            }
+            // Copy phys_blocks and orig_blocks into mapped staging.
+            unsafe {
+                std::ptr::copy_nonoverlapping(phys_slots.as_ptr(), mf.stage.pf_phys_h, n_blks);
+                std::ptr::copy_nonoverlapping(wave_blks.as_ptr() as *const i32, mf.stage.pf_orig_h, n_blks);
+            }
+            let (qm_addr, mw_c) = if let Some((full_mask, mw_stride)) = row_masks {
+                let mw_c = n_blks.div_ceil(32).max(1);
+                let b_min = wave_blks[0] as usize;
+                let b_max = *wave_blks.last().unwrap() as usize;
+                let w_lo = b_min >> 5;
+                let w_hi = (b_max >> 5).min(mw_stride.saturating_sub(1));
+                let mut blk_to_u = vec![-1i32; b_max - b_min + 1];
+                for (u, &b) in wave_blks.iter().enumerate() {
+                    blk_to_u[b as usize - b_min] = u as i32;
+                }
+                let dst = unsafe { std::slice::from_raw_parts_mut(mf.stage.pf_mask_h, t * mw_c) };
+                dst.fill(0);
+                for r in 0..t {
+                    let src_row = &full_mask[r * mw_stride..(r + 1) * mw_stride];
+                    let dst_row = &mut dst[r * mw_c..(r + 1) * mw_c];
+                    for w in w_lo..=w_hi {
+                        let mut m = src_row[w];
+                        while m != 0 {
+                            let bit = m.trailing_zeros() as usize;
+                            let b = (w << 5) + bit;
+                            if b >= b_min && b <= b_max {
+                                let u = blk_to_u[b - b_min];
+                                if u >= 0 {
+                                    let uu = u as usize;
+                                    dst_row[uu >> 5] |= 1u32 << (uu & 31);
+                                }
+                            }
+                            m &= m - 1;
+                        }
+                    }
+                }
+                (mf.stage.pf_mask_d, mw_c)
+            } else {
+                (0u64, 0usize)
+            };
+            g.attn_prefill_paged_256(q, kc.addr(), vc.addr(), qg, out, step, 0, t, nh, nkv, scale, qm_addr, mw_c, sink_addr, mf.stage.pf_phys_d, mf.stage.pf_orig_d, n_blks, wave_flags, ml_buf)?;
+            g.sync()?;
+            Ok(())
+        };
+
+        let Some((mbuf, mw_stride)) = mask_buf else {
+            // Dense regime (cur_pos + t < 4*(top+1)): attend to all blocks 0..=last_b (<= 513 blocks << pool_blocks).
+            let last_b = (cur_pos + t).saturating_sub(1) / QSA_POOL;
+            let unique: Vec<u32> = (0..=last_b as u32).collect();
+            return run_kv_wave(&unique, None, 3);
+        };
+
+        // Sparse QSA regime (up to 1,048,576 tokens!): download compact `t * mw_stride` mask ONCE,
+        // compute exact union of active QSA blocks across all `t` queries, then stream sorted KV waves
+        // through the VRAM LRU pool with exact online-softmax merge (every SSD block read AT MOST ONCE).
+        g.sync()?;
+        let nb_cur = ((cur_pos + t).saturating_sub(1) / QSA_POOL) + 1;
+        let mw_active = nb_cur.div_ceil(32).min(mw_stride);
+        let max_tile_blks = mf.pool_blocks.saturating_sub(128).max(520);
+        let chunk_mask = g.get::<u32>(mbuf, 0, t * mw_stride)?;
+
+        let mut union_words = vec![0u32; mw_active];
+        for r in 0..t {
+            let row = &chunk_mask[r * mw_stride..r * mw_stride + mw_active];
+            for w in 0..mw_active {
+                union_words[w] |= row[w];
+            }
+        }
+        let mut unique: Vec<u32> = Vec::with_capacity(2048);
+        for (w_idx, &word) in union_words.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                let b = (w_idx << 5) + bit;
+                if b < nb_cur {
+                    unique.push(b as u32);
+                }
+                m &= m - 1;
+            }
+        }
+        let n_waves = unique.len().div_ceil(max_tile_blks);
+        for (w_idx, wave_blks) in unique.chunks(max_tile_blks).enumerate() {
+            let mut flags = 0i32;
+            if w_idx == 0 { flags |= 1; }
+            if w_idx + 1 == n_waves { flags |= 2; }
+            run_kv_wave(wave_blks, Some((&chunk_mask, mw_stride)), flags)?;
         }
         Ok(())
     }
@@ -4095,6 +4746,8 @@ impl<'a> GpuModel<'a> {
         self.tokens += nt;
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
+        let t_passes = self.active_loop_passes();
+        let loop_span = self.loop_rt.as_ref().map(|rt| (rt.cfg.core_start, rt.cfg.core_end));
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
@@ -4108,6 +4761,20 @@ impl<'a> GpuModel<'a> {
                 self.misses += misses;
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
                 cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+            }
+            if t_passes > 1 && let Some((cs, ce)) = loop_span {
+                for pass in 1..t_passes {
+                    for il in cs..ce {
+                        if cache.layer(il).is_none() { continue; }
+                        if fast { self.hits += k * nt; continue; }
+                        let r = w.routing(w.mb_slot(il, pass));
+                        self.mailbox_reads.set(self.mailbox_reads.get() + 1);
+                        let (hits, misses) = tally(&r);
+                        self.hits += hits;
+                        self.misses += misses;
+                        cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                    }
+                }
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).

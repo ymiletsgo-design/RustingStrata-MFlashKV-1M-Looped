@@ -18,8 +18,11 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 89] = [
-    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 102] = [
+    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "qsa_pool_q8", "qsa_score_q8",
+    "kv_store_paged", "kv_store_paged_turbo", "mflashkv_post_req", "mflashkv_scatter_kv", "mflashkv_gather_kv", "attn_prefill_paged_256",
+    "loop_entry_prep", "loop_entry_apply", "loop_mixer_norm", "loop_mixer_apply", "loop_cd_hidden",
+    "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
@@ -480,7 +483,7 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
         else if name.starts_with("mla_attn") { "mla_attn*" }
         else { return None };
     let need = match family {
-        "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].parse::<usize>().ok()?),
+        "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].trim_start_matches("paged_").parse::<usize>().ok()?),
         "attn_decode_gqa*" => {
             let hd = name["attn_decode_gqa".len()..].trim_start_matches('4');
             let hd = hd.strip_prefix('_')?.parse::<usize>().ok()?;
@@ -736,7 +739,7 @@ impl Gpu {
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
             // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
-            let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
+            let need = match need { Some((fam, _)) if (n == "attn_prefill_256" || n == "attn_prefill_paged_256") && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
             if let Some(v) = set {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
@@ -2057,6 +2060,92 @@ impl Backend for Gpu {
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        Ok(())
+    }
+
+    fn qsa_pool_q8(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, nbs: usize) -> anyhow::Result<()> {
+        launch!(self, "qsa_pool_q8", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps, nbs as i32);
+        Ok(())
+    }
+
+    fn qsa_select_q8(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+        launch!(self, "qsa_score_q8", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        Ok(())
+    }
+
+    fn alloc_mapped_pinned(&self, bytes: usize) -> anyhow::Result<(Buf, *mut u8)> {
+        let len = bytes.max(4096).next_multiple_of(4096);
+        let words = len / 4;
+        let (b, h) = self.host_mailbox(words)?;
+        Ok((b, h as *mut u8))
+    }
+
+    fn kv_store_paged(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, phys_pos: u64, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
+            anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
+            launch!(self, "kv_store_paged_turbo", cfg(((n * t / 128) as u32, 1), 128, 0),
+                k, v, kc, vc, n as i32, (n * t) as i32, phys_pos, hd as i32);
+        } else {
+            launch!(self, "kv_store_paged", Self::grid(n * t), k, v, kc, vc, n as i32, (n * t) as i32, phys_pos, hd as i32);
+        }
+        Ok(())
+    }
+
+    fn mflashkv_post_and_wait(&self, step: u64, sel: u64, d_step_in: u64, d_sel_in: u64, nt: usize, sst: usize, mb: u64, seq: u64, cb_ctx_ptr: usize) -> anyhow::Result<()> {
+        launch!(self, "mflashkv_post_req", cfg((1, 1), 256, 0), step, sel, d_step_in, d_sel_in, nt as i32, sst as i32, mb, seq, cb_ctx_ptr as u64);
+        launch!(self, "ha_wait", cfg((1, 1), 32, 0), mb, seq);
+        Ok(())
+    }
+
+    fn mflashkv_scatter_kv(&self, d_ctrl: u64, d_miss_slots: u64, d_miss_pages: u64, kc: u64, vc: u64, k_blk_bytes: usize, v_blk_bytes: usize, pages_per_blk: usize) -> anyhow::Result<()> {
+        launch!(self, "mflashkv_scatter_kv", cfg((64, 1), 256, 0), d_ctrl, d_miss_slots, d_miss_pages, kc, vc, k_blk_bytes as i32, v_blk_bytes as i32, pages_per_blk as i32);
+        Ok(())
+    }
+
+    fn mflashkv_gather_kv(&self, d_slots: u64, count: usize, kc: u64, vc: u64, d_pages_out: u64, k_blk_bytes: usize, v_blk_bytes: usize, pages_per_blk: usize) -> anyhow::Result<()> {
+        if count == 0 { return Ok(()); }
+        let blocks = (count as u32).min(64);
+        launch!(self, "mflashkv_gather_kv", cfg((blocks, 1), 256, 0), d_slots, count as i32, kc, vc, d_pages_out, k_blk_bytes as i32, v_blk_bytes as i32, pages_per_blk as i32);
+        Ok(())
+    }
+
+    fn attn_prefill_paged_256(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, q_off: usize, t: usize, nh: usize, nkv: usize, scale: f32, qm: u64, mw: usize, sink: u64, phys_blocks: u64, orig_blocks: u64, n_blocks: usize, wave_flags: i32, ml_buf: u64) -> anyhow::Result<()> {
+        let bk = if self.turing { 16 } else { FA_BK };
+        let smem = attn_prefill_smem_bk(256, bk) as u32;
+        launch!(self, "attn_prefill_paged_256", cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+            q, kc, vc, qg, out, step, q_off as i32, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, phys_blocks, orig_blocks, n_blocks as i32, wave_flags, ml_buf);
+        Ok(())
+    }
+
+    fn loop_entry_prep(&self, anchor: u64, s_prev: u64, norm_a_w: u64, norm_s_w: u64, cat_out: u64, stats_out: u64, nt: usize, d: usize, hc: usize, s_hat_rms_match: bool) -> anyhow::Result<()> {
+        launch!(self, "loop_entry_prep", cfg(((nt * hc) as u32, 1), 256, 0),
+            anchor, s_prev, norm_a_w, norm_s_w, cat_out, stats_out, d as i32, hc as i32, i32::from(s_hat_rms_match));
+        Ok(())
+    }
+
+    fn loop_entry_apply(&self, anchor: u64, cat_in: u64, delta: u64, stats_in: u64, gs_eff: u64, gm_eff: u64, out: u64, nt: usize, d: usize, hc: usize, delta_rms_match: bool) -> anyhow::Result<()> {
+        launch!(self, "loop_entry_apply", cfg(((nt * hc) as u32, 1), 256, 0),
+            anchor, cat_in, delta, stats_in, gs_eff, gm_eff, out, d as i32, hc as i32, i32::from(delta_rms_match));
+        Ok(())
+    }
+
+    fn loop_mixer_norm(&self, m_prev: u64, norm_w: u64, u_out: u64, nt: usize, d: usize, hc: usize) -> anyhow::Result<()> {
+        launch!(self, "loop_mixer_norm", cfg(((nt * hc) as u32, 1), 256, 0),
+            m_prev, norm_w, u_out, d as i32, hc as i32);
+        Ok(())
+    }
+
+    fn loop_mixer_apply(&self, x_inout: u64, delta: u64, one_plus_dk: u64, gamma: u64, nt: usize, d: usize, hc: usize, delta_rms_match: bool) -> anyhow::Result<()> {
+        launch!(self, "loop_mixer_apply", cfg(((nt * hc) as u32, 1), 256, 0),
+            x_inout, delta, one_plus_dk, gamma, d as i32, hc as i32, i32::from(delta_rms_match));
+        Ok(())
+    }
+
+    fn loop_cd_hidden(&self, final_inout: u64, ref_in: u64, omega: f32, nt: usize, d: usize, hc: usize, rms_match_streams: bool) -> anyhow::Result<()> {
+        launch!(self, "loop_cd_hidden", cfg(((nt * hc) as u32, 1), 256, 0),
+            final_inout, ref_in, omega, d as i32, hc as i32, i32::from(rms_match_streams));
         Ok(())
     }
 

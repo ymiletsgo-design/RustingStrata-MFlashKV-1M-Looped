@@ -656,6 +656,8 @@ pub struct ChatRequest {
     /// `logit_bias`, and a GBNF `grammar` the reply must follow (see `crate::grammar`).
     pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
     pub grammar: Option<std::sync::Arc<crate::grammar::Grammar>>,
+    /// Optional per-request recurrence pass count for Looped-Qwen4 (`1` = stock, `2..=3` = looped).
+    pub loop_passes: Option<usize>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
 }
@@ -755,7 +757,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar,
+        loop_passes: int("loop_passes", 1)?.map(|n| n as usize), head_sent: false })
 }
 
 impl ChatRequest {

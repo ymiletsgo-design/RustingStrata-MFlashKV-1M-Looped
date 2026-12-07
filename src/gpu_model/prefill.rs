@@ -93,6 +93,8 @@ pub(super) struct Scratch {
     ints: Buf,
     tiles: Buf,
     staging: Buf,
+    /// Online-softmax `(m, l)` wave accumulator for MFlashKV paged prefill (`[chunk, n_head, 2]`).
+    ml_buf: Buf,
 }
 
 impl Scratch {
@@ -155,6 +157,7 @@ impl Scratch {
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
             ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
             staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
+            ml_buf: gpu.zeros::<f32>((chunk * c.n_head * 2).max(1))?,
         })
     }
 
@@ -166,6 +169,7 @@ impl Scratch {
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
+            + self.ml_buf.len()
     }
 }
 
@@ -329,6 +333,10 @@ impl GpuModel<'_> {
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        if self.active_loop_passes() != self.saved_loop_passes {
+            self.reset()?;
+            return Ok(0);
+        }
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
@@ -568,7 +576,33 @@ impl GpuModel<'_> {
                 Ok(())
             })
         };
-        for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+        let t_passes = if rows.is_none() { self.active_loop_passes() } else { 1 };
+        let mut plan: Vec<(usize, usize)> = Vec::with_capacity(self.layers.len() + 34);
+        if t_passes > 1 && let Some(rt) = &self.loop_rt {
+            let (cs, ce) = (rt.cfg.core_start, rt.cfg.core_end);
+            for il in 0..cs { plan.push((il, 0)); }
+            for il in cs..ce { plan.push((il, 0)); }
+            for p in 1..t_passes {
+                for il in cs..ce { plan.push((il, p)); }
+            }
+            for il in ce..self.layers.len() { plan.push((il, 0)); }
+        } else {
+            for i in 0..self.layers.len() { plan.push((self.first + i, 0)); }
+        }
+        if mtp.is_some() { plan.push((c.n_layer, 0)); }
+
+        for (step_idx, &(il, pass)) in plan.iter().enumerate() {
+            let ly = if il == c.n_layer { &mtp.unwrap().layer } else { &self.layers[il - self.first] };
+            if t_passes > 1 && il < c.n_layer && let Some(rt) = &self.loop_rt {
+                if il == rt.cfg.core_start && pass == 0 {
+                    g.dtod(&pf.slab, 0, &rt.anchor, 0, 4 * t * d)?;
+                } else if il == rt.cfg.core_start && pass >= 1 {
+                    rt.run_workspace_entry(&**g, rt.anchor.addr(), rt.s_prev.addr(), x, t, pass, t_passes, true)?;
+                }
+                if pass >= 1 && rt.mixers.contains_key(&il) {
+                    rt.run_mixer(&**g, il, x, rt.s_prev.addr(), t, pass, t_passes, true)?;
+                }
+            }
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
@@ -664,6 +698,9 @@ impl GpuModel<'_> {
             if dense.is_some() { rot(h, ne, 0, t)?; }
             match &ly.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
+                    let extra_d = if pass > 0 { self.loop_rt.as_ref().and_then(|rt| rt.extra.get(pass - 1)?.delta.get(&il)) } else { None };
+                    let conv_cur = extra_d.map_or(&conv[self.cur], |st| &st.conv);
+                    let s_cur = extra_d.map_or(&s[self.cur], |st| &st.s);
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
                     // Rows mode: this layer's part of `Batch::kvt` holds each row's conv and scan state (`batch_rows`).
                     // Rows of one slot scan in order, so a launch takes a run of rows with distinct slots.
@@ -686,7 +723,7 @@ impl GpuModel<'_> {
                             let (st, o) = (sl[r0..r1].iter().map(|&s| conv[s].addr()).collect::<Vec<_>>(), (4 * r0 * channels) as u64);
                             g.conv_silu_rows(at(l.a) + o, tab(r0), &st, conv_w.ptr, at(l.c) + o, channels, c.ssm_conv, eps)?;
                         },
-                        None => g.conv_seq(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
+                        None => g.conv_seq(at(l.a), conv_cur.addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
                     }
                     // The beta and alpha GEMMs (16 blocks each) run beside the norm: batch launches alternate streams.
                     g.batch(&mut || {
@@ -707,7 +744,7 @@ impl GpuModel<'_> {
                                 g.deltanet_rows(at(l.c) + (4 * r0 * channels) as u64, tab(r0), &st, eb + (4 * r0 * nv) as u64, eg + (4 * r0 * nv) as u64,
                                                 at(l.d) + (4 * r0 * c.ssm_d_inner) as u64, nk, nv, c.k_interleave, dk, dv, scale, channels)?;
                             },
-                            None => g.deltanet(at(l.c), s[self.cur].addr(), eb, eg, 0, 0, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
+                            None => g.deltanet(at(l.c), s_cur.addr(), eb, eg, 0, 0, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
                         }
                         Ok(())
                     };
@@ -720,7 +757,7 @@ impl GpuModel<'_> {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
-                    probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
+                    probe(&mut tr, "state", s_cur, s_cur.addr(), s_cur.len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
@@ -742,6 +779,10 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                    let extra_a = if pass > 0 { self.loop_rt.as_ref().and_then(|rt| rt.extra.get(pass - 1)?.attn.get(&il)) } else { None };
+                    let kc_cur = extra_a.map_or(&kc[self.cur], |st| &st.kc);
+                    let vc_cur = extra_a.map_or(&vc[self.cur], |st| &st.vc);
+                    let mf_il = extra_a.map_or(il, |st| st.mflash_il);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
@@ -752,40 +793,73 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    let cur_pos = if let Some(mh) = mtp.filter(|_| il == c.n_layer) { mh.pos } else { self.pos };
+                    let mf_layer = self.mflashkv.is_some() && qsa.is_some();
+                    if mf_layer {
+                        self.mflashkv_prefill_store(mf_il, cur_pos, t, kk, vv, kc_cur, vc_cur, kv, hd)?;
+                    } else {
+                        g.kv_store(kk, vv, kc_cur.addr(), vc_cur.addr(), kv, t, step, hd)?;
+                    }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     let (qm, mw) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
+                            let r_addr = if let (Some(st), Some(rt)) = (extra_a, self.loop_rt.as_ref()) {
+                                rt.extra_qsa_ring.as_ref().unwrap().0.addr() + st.qsa_ring_off
+                            } else {
+                                b.ring[self.cur].addr() + a.ring
+                            };
+                            let p_addr = if let Some(st) = extra_a {
+                                st.qsa_pool.as_ref().unwrap().addr()
+                            } else {
+                                a.pool[self.cur].addr()
+                            };
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            if b.q8 {
+                                g.qsa_pool_q8(ik, r_addr, p_addr, a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, b.nbs)?;
+                            } else {
+                                g.qsa_pool(ik, r_addr, p_addr, a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            }
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
-                            if self.pos + t >= super::QSA_POOL * (b.top + 1) {
+                            if cur_pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
-                                for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                 step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
+                                // Compact stride for MFlashKV cuts mask D2H by 8-18x!
+                                let nb_cur = ((cur_pos + t).saturating_sub(1) / super::QSA_POOL) + 1;
+                                let mw_use = if mf_layer { nb_cur.div_ceil(32).max(1).min(b.mw) } else { b.mw };
+                                for r0 in (0..t).step_by(b.qsa_rows) {
+                                    if b.q8 {
+                                        g.qsa_select_q8(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, b.mask.addr() + (4 * r0 * mw_use) as u64,
+                                                        step, r0, b.qsa_rows.min(t - r0), b.nbs, b.top, 0, mw_use)?;
+                                    } else {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, b.mask.addr() + (4 * r0 * mw_use) as u64,
+                                                     step, r0, b.qsa_rows.min(t - r0), b.nbs, b.top, 0, mw_use)?;
+                                    }
                                 }
-                                (b.mask.addr(), b.mw)
+                                (b.mask.addr(), mw_use)
                             } else { (0, 0) }
                         }
                         _ => (0, 0),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                    let (kca, vca) = match &self.kv_stage {
-                        Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
-                            (sk.addr(), sv.addr())
-                        }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
-                    };
-                    g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    if mf_layer {
+                        let mask_ref = if qm != 0 { Some((&self.qsa.as_ref().unwrap().mask, mw)) } else { None };
+                        self.mflashkv_prefill_attn(mf_il, cur_pos, t, at(l.b), kc_cur, vc_cur, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), mask_ref, sink_addr, pf.ml_buf.addr())?;
+                    } else {
+                        let (kca, vca) = match &self.kv_stage {
+                            Some((sk, sv)) if pass == 0 && crate::host_attn::on_host(il) => {
+                                let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
+                                g.dtod(kc_cur, 0, sk, 0, bytes)?;
+                                g.dtod(vc_cur, 0, sv, 0, bytes)?;
+                                (sk.addr(), sv.addr())
+                            }
+                            _ => (kc_cur.addr(), vc_cur.addr()),
+                        };
+                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
@@ -1117,12 +1191,14 @@ impl GpuModel<'_> {
                     }
                     // "mo" is zero: hc_write clears it after use.
                     let fx = if ly.hc.is_some() { at(l.mo) } else { x };
+                    let next_il_opt = plan.get(step_idx + 1).map(|&(nil, _)| nil).filter(|&nil| nil < c.n_layer);
                     if early_enabled && c.hadamard.is_none()
-                        && self.layers.get(il + 1 - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
-                        && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
+                        && let Some(next_il) = next_il_opt
+                        && self.layers.get(next_il - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
+                        && MATS.iter().all(|name| model.w.layer(next_il, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
-                        let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
-                        stage_early(cache, il + 1, &experts)?;
+                        let experts = plan_early(cache, next_il, t, frac, early_utilization, true);
+                        stage_early(cache, next_il, &experts)?;
                         ahead = Some(experts);
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
@@ -1154,6 +1230,19 @@ impl GpuModel<'_> {
                                 g.dtod(&pf.slab, 4 * r * ne, dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
                             }
                         }
+                    }
+                }
+            }
+            if t_passes > 1 && il < c.n_layer && let Some(rt) = &self.loop_rt {
+                if il + 1 == rt.cfg.core_end {
+                    if pass + 1 < t_passes {
+                        g.dtod(&pf.slab, 0, &rt.s_prev, 0, 4 * t * d)?;
+                    }
+                    if pass == 0 && let Some(s0) = &rt.s_0 {
+                        g.dtod(&pf.slab, 0, s0, 0, 4 * t * d)?;
+                    }
+                    if pass + 1 == t_passes {
+                        rt.run_loop_cd(&**g, x, t)?;
                     }
                 }
             }

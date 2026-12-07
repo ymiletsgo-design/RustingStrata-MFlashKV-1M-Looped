@@ -1,4 +1,14 @@
 /target
+/mflashkv-wincuda/build/
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.gguf
+*.safetensors
+*.cubin
+*.bin
 
 /.omp
 /.claude/

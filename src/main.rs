@@ -214,6 +214,18 @@ struct Engine {
     /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16).
     #[arg(long, default_value = "f16", value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"])]
     kv: String,
+    /// Enable MFlashKV SSD-backed paged KV cache + compressed QSA index for 1M+ context on limited VRAM.
+    #[arg(long)]
+    mflashkv: bool,
+    /// Path to a Looped-Qwen4-35B-A3B safetensors adapter (`ckpt_best.safetensors` / `ckpt_best_alesha_v3.safetensors`).
+    #[arg(long, value_name = "FILE")]
+    loop_adapter: Option<PathBuf>,
+    /// Default recurrence pass count when `--loop-adapter` is loaded (`1` = stock bit-identical, `2` = 56L, `3` = 72L).
+    #[arg(long)]
+    loop_passes: Option<usize>,
+    /// Optional LoopCD-Hidden extrapolation weight right before Coda (`0.0` = off, e.g. `0.15` for agentic state planning).
+    #[arg(long, default_value_t = 0.0)]
+    loop_cd_omega: f32,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
@@ -841,6 +853,8 @@ impl Engine {
         if self.tail_skip > 0 && parallel > 1 {
             say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
         }
+        rusting_strata::mflashkv::set_cli_enabled(self.mflashkv);
+        rusting_strata::loop_adapter::set_cli_loop(self.loop_adapter.clone(), self.loop_passes, self.loop_cd_omega);
         rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
@@ -5190,8 +5204,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return sent;
                 }
             };
+            // Apply per-request `loop_passes` override (or server default) when a Looped-Qwen4 adapter is loaded.
+            let active_lp = if let Runner::Gpu(g) = r {
+                if g.max_loop_passes() > 1 {
+                    let want = req.loop_passes.unwrap_or_else(|| e.loop_passes.unwrap_or(3));
+                    g.set_loop_passes(want);
+                }
+                g.active_loop_passes()
+            } else { 1 };
             // One line per chat request, and one when it finishes (see `log` above).
-            say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
+            say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={} loop_T={active_lp}",
                 ids.len(), req.stream, req.tools.len());
             // The request's own expert hit rate, from the cache counters before and after it.
             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
