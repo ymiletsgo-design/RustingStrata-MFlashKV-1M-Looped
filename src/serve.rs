@@ -1,0 +1,1329 @@
+//! The small HTTP/1.1 subset `rustingstrata serve` speaks (std::net, one request per connection) and its chat request.
+
+use crate::chat::{Json, Msg, tool_def};
+use anyhow::{Context, bail};
+use serde_json::Value;
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub host: String,
+    pub auth: String,
+    pub json: bool,
+    /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
+    /// proxy's, not the client's.
+    pub proxied: bool,
+    /// `Origin` and `Access-Control-Request-Headers`, for `--cors-origin`.
+    pub origin: String,
+    pub cors_headers: String,
+    pub body: Vec<u8>,
+    /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
+    pub queued: Option<std::sync::Arc<Queued>>,
+}
+
+/// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`, which wins when both
+/// are present). Headers are capped at 64 KiB and the body at 8 MiB.
+pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> { read_request_with(r, &|_| false) }
+
+/// [`read_request`], but a saved chat may be 256 MiB and a sandbox file 48 MiB when `big` passes the request's head
+/// (its body still empty): the caller's guard, so a stranger cannot make the server hold that much.
+pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<Request> {
+    let mut h = r.take(64 << 10);
+    let mut line = String::new();
+    h.read_line(&mut line)?;
+    let mut it = line.split_whitespace();
+    let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
+    let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut origin, mut cors_headers) = (String::new(), String::new());
+    loop {
+        line.clear();
+        if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
+        let l = line.trim_end();
+        if l.is_empty() { break; }
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let (k, v) = (k.to_ascii_lowercase(), v.trim());
+        match k.as_str() {
+            "content-length" => len = v.parse().context("bad Content-Length")?,
+            "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+            "host" => host = v.to_string(),
+            "authorization" => auth = v.to_string(),
+            // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
+            "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
+            "content-type" => json = v.starts_with("application/json"),
+            "forwarded" | "x-real-ip" => proxied = true,
+            "origin" => origin = v.to_string(),
+            "access-control-request-headers" => cors_headers = v.to_string(),
+            _ if k.starts_with("x-forwarded-") => proxied = true,
+            _ => {}
+        }
+    }
+    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
+    // but only from someone the guard lets in.
+    let mut q = Request { method, path, host, auth, json, proxied, origin, cors_headers, body: Vec::new(), queued: None };
+    let max: usize = match q.path.split('?').next().unwrap_or_default() {
+        "/api/chat" if q.method == "POST" && big(&q) => 256 << 20,
+        "/api/sandbox/file" if q.method == "POST" && big(&q) => 48 << 20,
+        _ => 8 << 20,
+    };
+    // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
+    // still io's UnexpectedEof, the error `read_exact` gave.
+    let mut body = Vec::new();
+    if chunked {
+        // Each chunk: a hex size (extensions after ';' are ignored), CRLF, the bytes, CRLF. Size 0 ends the body;
+        // trailer lines after it are read and dropped.
+        loop {
+            line.clear();
+            if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 { bail!("chunked body cut off"); }
+            let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
+            if n == 0 { break; }
+            if n > max - body.len() { bail!("body too large"); }
+            let at = body.len();
+            r.by_ref().take(n as u64).read_to_end(&mut body)?;
+            if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
+            line.clear();
+            r.by_ref().take(1 << 10).read_line(&mut line)?;
+            if !line.trim_end().is_empty() { bail!("bad chunk end"); }
+        }
+        let mut t = r.by_ref().take(64 << 10);
+        loop {
+            line.clear();
+            if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
+        }
+    } else {
+        if len > max { bail!("body too large"); }
+        r.by_ref().take(len as u64).read_to_end(&mut body)?;
+        if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
+    }
+    q.body = body;
+    Ok(q)
+}
+
+/// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
+pub const REQUEST_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A connection read until `end`, which the accept loop sets `REQUEST_TIME` ahead (the error names that limit). Each
+/// read still waits at most 30 s for the next byte, but that alone let a client that sends a byte every 29 s hold its
+/// connection, and a place in `--max-waiting`, for as long as it liked.
+pub struct Deadline<'a> { c: &'a std::net::TcpStream, end: std::time::Instant }
+
+impl<'a> Deadline<'a> {
+    pub fn new(c: &'a std::net::TcpStream, end: std::time::Instant) -> Self { Deadline { c, end } }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        let late = || Error::new(ErrorKind::TimedOut, format!("the request did not arrive within {} s", REQUEST_TIME.as_secs()));
+        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        // `set_read_timeout` refuses a zero duration.
+        if left.is_zero() { return Err(late()); }
+        let wait = left.min(std::time::Duration::from_secs(30));
+        self.c.set_read_timeout(Some(wait))?;
+        // A read that waited for all the time left ran into `end` (Unix reports WouldBlock, Windows TimedOut).
+        self.c.read(b).map_err(|e| if wait == left && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { late() } else { e })
+    }
+}
+
+/// `POST /v1/vram`'s body, `{"reserve_mib": N}`: the VRAM to keep free in bytes, or `None` for `null` or no key (the
+/// `--vram-margin` each device loaded with). A number past what fits saturates, which shrinks the cache to its floor.
+pub fn vram_reserve_request(body: &[u8]) -> anyhow::Result<Option<usize>> {
+    let v: Value = serde_json::from_slice(body).context("the body must be JSON, as {\"reserve_mib\": 4096}")?;
+    match &v["reserve_mib"] {
+        Value::Null => Ok(None),
+        r => r.as_u64().map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX).saturating_mul(1 << 20)))
+            .context("reserve_mib: a whole number of MiB, 0 or more, or null"),
+    }
+}
+
+/// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays
+/// inside `--slot-save-path`.
+pub fn plain_file_name(f: &str) -> bool {
+    !f.is_empty() && f.len() <= 255 && !f.starts_with('.') && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Host header check against DNS rebinding: a loopback name, the host the server was bound to, or a name the user
+/// explicitly allowed (`--allowed-hosts` / `STRATA_ALLOWED_HOSTS`).
+pub fn host_ok(host: &str, bound: &str, allowed: &[String]) -> bool {
+    let name = |s: &str| {
+        let s = s.trim();
+        s.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(s, |x| x.0).trim_end_matches('.').to_ascii_lowercase()
+    };
+    let n = name(host);
+    !n.is_empty() && (matches!(n.as_str(), "localhost" | "127.0.0.1" | "[::1]") || n == name(bound) || allowed.iter().any(|a| name(a) == n))
+}
+
+/// Whether the client closed the connection (it sends nothing more after its request).
+pub fn gone(c: &std::net::TcpStream) -> bool {
+    if c.set_nonblocking(true).is_err() { return false; }
+    let r = c.peek(&mut [0]);
+    let _ = c.set_nonblocking(false);
+    match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
+}
+
+/// The longest time a stream sends nothing.
+const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The error text for a prompt longer than the context. Clients that compact a conversation when it overflows (Pi, and
+/// others with the same patterns) look for these words: "prompt is too long" (Anthropic) and "exceeds the available
+/// context size" (llama.cpp server) (issue #130).
+pub fn too_long(prompt: usize, limit: usize) -> String {
+    format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)")
+}
+
+/// One untimed 512-token prefill at load (`STRATA_WARMUP=0` skips it); `prefill` feeds the tokens and resets the
+/// model. A MoE model larger than free RAM otherwise reads its CPU experts off the drive one page fault at a time
+/// during the first request (GigaChat 4: 33 tok/s instead of ~400); this fills the VRAM expert cache and the page
+/// cache before a request waits on them.
+pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) -> anyhow::Result<()> {
+    if std::env::var("STRATA_WARMUP").as_deref() == Ok("0") { return Ok(()); }
+    let t = std::time::Instant::now();
+    let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
+    let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(512).collect();
+    prefill(&ids);
+    crate::say!("warm-up: {} tokens in {:.1} s", ids.len(), t.elapsed().as_secs_f32());
+    Ok(())
+}
+
+/// Runs `f`, the prefill of a request. For a stream, whose response head is written before the call, an SSE comment
+/// goes out every 15 s until `f` returns, so a client that waits a limited time for the next byte keeps waiting
+/// through a long prompt (`f` must not write to `c`).
+pub fn alive<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce() -> T) -> T { alive_every(c, stream.then_some(KEEP), f) }
+
+/// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
+/// such as Inkling 2). After `QUEUE_HEAD` in the queue its response head goes out, then `: keep-alive` every 15 s,
+/// so a client with a time limit for the head (OpenCode) waits for its turn instead of giving up. `take` ends that
+/// when the model picks the request; the thread also ends when the request is dropped.
+pub struct Queued { picked: std::sync::Mutex<bool>, cv: std::sync::Condvar, head: std::sync::atomic::AtomicBool }
+
+pub const QUEUE_HEAD: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Queued {
+    pub fn start(c: &std::net::TcpStream) -> std::io::Result<std::sync::Arc<Queued>> {
+        use std::io::Write;
+        let q = std::sync::Arc::new(Queued { picked: Default::default(), cv: Default::default(), head: Default::default() });
+        let (w, mut c) = (std::sync::Arc::downgrade(&q), c.try_clone()?);
+        std::thread::spawn(move || {
+            let mut wait = QUEUE_HEAD;
+            while let Some(q) = w.upgrade() {
+                let (g, _) = q.cv.wait_timeout_while(q.picked.lock().unwrap(), wait, |p| !*p).unwrap();
+                // A dropped request leaves only this thread's reference: write nothing for it.
+                if *g || std::sync::Arc::strong_count(&q) == 1 { return; }
+                // Written under the lock, so `take` returns after a write in progress.
+                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) { c.write_all(b": keep-alive\n\n") } else { c.write_all(sse_head(&c).as_bytes()) };
+                if out.is_err() { return; }
+                wait = KEEP;
+            }
+        });
+        Ok(q)
+    }
+    /// The model picked the request: stops the thread. True when the response head is already out.
+    pub fn take(&self) -> bool {
+        *self.picked.lock().unwrap() = true;
+        self.cv.notify_all();
+        self.head.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The response head of a streamed chat.
+pub fn sse_head(c: &std::net::TcpStream) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n", cors(c))
+}
+
+/// `--cors-origin`: the origins whose pages may call the server (`*` for any). Not set: no CORS headers.
+pub static CORS_ORIGINS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The CORS header lines (each ending in CRLF) for a request from `origin`; empty when `--cors-origin` is not set or
+/// does not name it. `requested` is the preflight's `Access-Control-Request-Headers`, allowed besides the key headers.
+pub fn cors_lines(origin: &str, requested: &str) -> String {
+    CORS_ORIGINS.get().map_or_else(String::new, |a| cors_lines_for(a, origin, requested))
+}
+
+fn cors_lines_for(allowed: &[String], origin: &str, requested: &str) -> String {
+    let o = if allowed.iter().any(|a| a == "*") { "*" } else if !origin.is_empty() && allowed.iter().any(|a| a == origin) { origin } else { return String::new() };
+    let extra = if requested.is_empty() { String::new() } else { format!(", {requested}") };
+    format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+        Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key{extra}\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n")
+}
+
+/// The CORS lines of each open connection's request, by peer address: the response heads are written in many
+/// places, each takes its connection's lines (`cors`) once, as every connection carries one response.
+static CORS_CONNS: std::sync::Mutex<Option<std::collections::HashMap<std::net::SocketAddr, String>>> = std::sync::Mutex::new(None);
+
+/// Keeps `r`'s CORS lines for the response head of connection `c` (nothing when `--cors-origin` is not set).
+pub fn cors_keep(c: &std::net::TcpStream, r: &Request) {
+    let lines = cors_lines(&r.origin, "");
+    if lines.is_empty() { return }
+    let Ok(p) = c.peer_addr() else { return };
+    let mut m = CORS_CONNS.lock().unwrap();
+    let m = m.get_or_insert_default();
+    // ponytail: a connection whose head was never written leaves its entry; the cap bounds that.
+    if m.len() > 4096 { m.clear(); }
+    m.insert(p, lines);
+}
+
+/// The CORS lines kept for connection `c` (`cors_keep`), taken for its response head; empty without them.
+pub fn cors(c: &std::net::TcpStream) -> String {
+    if CORS_ORIGINS.get().is_none() { return String::new() }
+    c.peer_addr().ok().and_then(|p| CORS_CONNS.lock().unwrap().as_mut()?.remove(&p)).unwrap_or_default()
+}
+
+/// `alive` with the time between two comments (`None`: no stream, nothing is written).
+pub fn alive_every<T>(c: &std::net::TcpStream, every: Option<std::time::Duration>, f: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    let Some(every) = every else { return f() };
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        // The end of `f` drops `tx`, which ends the wait at once.
+        s.spawn(move || { let mut c = c; while rx.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && c.write_all(b": keep-alive\n\n").is_ok() {} });
+        let r = f();
+        drop(tx);
+        r
+    })
+}
+
+/// What a stream writes while its text is held back (the body of a tool call): an SSE comment when `last` is 15 s
+/// old, so a client that gives up after some minutes without a byte (undici: 300 s) keeps reading. False when the
+/// client is gone.
+pub fn held(c: &mut impl std::io::Write, last: &mut std::time::Instant) -> bool {
+    if last.elapsed() < KEEP { return true; }
+    *last = std::time::Instant::now();
+    c.write_all(b": keep-alive\n\n").is_ok()
+}
+
+/// `Authorization` header check for `--api-key`, without an early exit on the first differing byte.
+/// The chat page of `serve`.
+pub const PAGE: &str = include_str!("web/index.html");
+
+/// The KaTeX files the chat page needs to show math in replies, by the path they are served at. Embedded like the
+/// page itself, so the server stays one file that works without the network.
+pub const KATEX: &[(&str, &str, &[u8])] = &[
+    ("katex.min.js", "application/javascript; charset=utf-8", include_bytes!("web/katex/katex.min.js")),
+    ("katex.min.css", "text/css; charset=utf-8", include_bytes!("web/katex/katex.min.css")),
+    ("fonts/KaTeX_AMS-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_AMS-Regular.woff2")),
+    ("fonts/KaTeX_Caligraphic-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Caligraphic-Bold.woff2")),
+    ("fonts/KaTeX_Caligraphic-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Caligraphic-Regular.woff2")),
+    ("fonts/KaTeX_Fraktur-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Fraktur-Bold.woff2")),
+    ("fonts/KaTeX_Fraktur-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Fraktur-Regular.woff2")),
+    ("fonts/KaTeX_Main-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Bold.woff2")),
+    ("fonts/KaTeX_Main-BoldItalic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-BoldItalic.woff2")),
+    ("fonts/KaTeX_Main-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Italic.woff2")),
+    ("fonts/KaTeX_Main-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Regular.woff2")),
+    ("fonts/KaTeX_Math-BoldItalic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Math-BoldItalic.woff2")),
+    ("fonts/KaTeX_Math-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Math-Italic.woff2")),
+    ("fonts/KaTeX_SansSerif-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Bold.woff2")),
+    ("fonts/KaTeX_SansSerif-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Italic.woff2")),
+    ("fonts/KaTeX_SansSerif-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Regular.woff2")),
+    ("fonts/KaTeX_Script-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Script-Regular.woff2")),
+    ("fonts/KaTeX_Size1-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size1-Regular.woff2")),
+    ("fonts/KaTeX_Size2-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size2-Regular.woff2")),
+    ("fonts/KaTeX_Size3-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size3-Regular.woff2")),
+    ("fonts/KaTeX_Size4-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size4-Regular.woff2")),
+    ("fonts/KaTeX_Typewriter-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Typewriter-Regular.woff2")),
+];
+
+/// What a chat of a model outside the main engine did, for the server's log and statistics.
+pub struct Done {
+    pub prompt: usize,
+    pub cached: usize,
+    pub completion: usize,
+    pub prefill_s: f64,
+    pub finish: &'static str,
+    /// Speculative drafts `(kind, proposed, accepted)` for this request, when any were proposed.
+    pub drafts: Option<(&'static str, usize, usize)>,
+}
+
+impl Done {
+    /// The llama-server `timings` block of this reply; `t` is when its prefill started.
+    pub fn timings(&self, t: std::time::Instant) -> Value {
+        let decode_ms = (t.elapsed().as_secs_f64() - self.prefill_s).max(0.0) * 1e3;
+        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms)
+    }
+}
+
+/// Primary model-based speculative drafter attached to a runner, paired with optional n-gram/suffix drafting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftModel {
+    None,
+    Mtp,
+    DFlash,
+    External,
+    Dspark,
+}
+
+/// Whether an optional `NgramDrafter` is actively enabled.
+pub fn ngram_enabled(ng: Option<&crate::ngram::NgramDrafter>) -> bool {
+    ng.is_some_and(|n| n.cfg.is_enabled())
+}
+
+/// Label for speculative draft acceptance logs across both the main GPU engine and `Runner::Own` architectures.
+pub fn draft_kind(model: DraftModel, ngram: bool) -> &'static str {
+    match (model, ngram) {
+        (DraftModel::DFlash, true) => "FlashCascade (DFlash + suffix/ngram)",
+        (DraftModel::DFlash, false) => "DFlash",
+        (DraftModel::External, true) => "FlashCascade (external draft + suffix/ngram)",
+        (DraftModel::External, false) => "external draft",
+        (DraftModel::Dspark, true) => "DSpark + speculative ngram",
+        (DraftModel::Dspark, false) => "DSpark",
+        (DraftModel::Mtp | DraftModel::None, true) => "speculative ngram",
+        (DraftModel::Mtp, false) => "MTP",
+        (DraftModel::None, false) => "speculative",
+    }
+}
+
+/// Per-request speculative draft counts `(kind, proposed, accepted)` from cumulative `(proposed, accepted)`
+/// counters before and after one request, or `None` when no drafts were proposed.
+pub fn draft_delta(kind: &'static str, before: (usize, usize), after: (usize, usize)) -> Option<(&'static str, usize, usize)> {
+    let proposed = after.0.saturating_sub(before.0);
+    (proposed > 0).then(|| (kind, proposed, after.1.saturating_sub(before.1).min(proposed)))
+}
+
+/// Suffix appended to `serve`'s `done:` log line when speculative drafts were proposed.
+pub fn format_drafts_suffix(drafts: Option<(&str, usize, usize)>) -> String {
+    match drafts {
+        Some((kind, proposed, accepted)) if proposed > 0 => {
+            format!(", {kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64)
+        }
+        _ => String::new(),
+    }
+}
+
+/// The `timings` block llama-server puts in its responses. llama-swap and other OpenAI-compatible clients read it for
+/// prefill/decode rates. `prompt_n` is the uncached part of the prompt and `cache_n` the part served from cache, as in
+/// llama-server.
+pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64, decode_ms: f64) -> Value {
+    let prompt_n = prompt.saturating_sub(cached);
+    let per_token_ms = |ms: f64, n: usize| if n == 0 { 0.0 } else { ms / n as f64 };
+    let per_second = |ms: f64, n: usize| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
+    serde_json::json!({
+        "prompt_n": prompt_n,
+        "prompt_ms": prefill_ms,
+        "prompt_per_token_ms": per_token_ms(prefill_ms, prompt_n),
+        "prompt_per_second": per_second(prefill_ms, prompt_n),
+        "predicted_n": completion,
+        "predicted_ms": decode_ms,
+        "predicted_per_token_ms": per_token_ms(decode_ms, completion),
+        "predicted_per_second": per_second(decode_ms, completion),
+        "cache_n": cached,
+    })
+}
+
+/// Writes one response with a body.
+pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
+    use std::io::Write;
+    let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{b}", b.len(), cors(c));
+}
+
+/// The chat of a model outside the main engine (Gemma 4, GLM, DeepSeek, Hy4, Inkling 2), which owns the model: it
+/// writes the whole reply to a POST /v1/chat/completions and returns what it did. An error is returned before
+/// anything is written.
+pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
+
+pub fn key_ok(auth: &str, key: &str) -> bool {
+    if key.is_empty() { return false; }
+    let a = auth.strip_prefix("Bearer ").unwrap_or("").as_bytes();
+    a.len() == key.len() && a.iter().zip(key.as_bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
+}
+
+/// The requests each customer key has open (`--max-per-key`), by key id.
+pub type Open = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>;
+
+/// One request's place in its key's count of open requests; dropping it frees the place.
+pub struct Hold(Open, u64);
+
+impl Hold {
+    /// A place for key `id`, or None when it already has `cap` requests open.
+    pub fn take(open: &Open, id: u64, cap: usize) -> Option<Hold> {
+        let mut m = open.lock().unwrap();
+        let n = m.entry(id).or_default();
+        if *n >= cap { return None; }
+        *n += 1;
+        Some(Hold(open.clone(), id))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.1) { *n -= 1; if *n == 0 { m.remove(&self.1); } }
+    }
+}
+
+/// The API keys: `--api-key` (all routes) and the `--api-keys` file (chat and model list only). No key at all
+/// leaves the server open, as for local use.
+#[derive(Clone, Default)]
+pub struct Keys {
+    pub admin: Option<String>,
+    /// (name, key), the name as the file gives it.
+    pub users: Vec<(String, String)>,
+}
+
+/// Who sent a request: the key's name for the usage log, a number that keeps each key's cached conversations
+/// apart (0 for the admin key or an open server), and whether it may use the admin routes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who { pub name: String, pub id: u64, pub admin: bool }
+
+impl Keys {
+    /// Reads a key file: one `name key` pair a line, `#` starts a comment.
+    pub fn parse(text: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let mut v: Vec<(String, String)> = vec![];
+        for (n, line) in text.lines().enumerate() {
+            let l = line.split('#').next().unwrap_or("").trim();
+            if l.is_empty() { continue; }
+            let mut it = l.split_whitespace();
+            let (Some(name), Some(key), None) = (it.next(), it.next(), it.next()) else { bail!("line {}: want `name key`", n + 1) };
+            if key.len() < 16 { bail!("line {}: key of {name} is shorter than 16 characters", n + 1); }
+            if v.iter().any(|(a, k)| a == name || k == key) { bail!("line {}: name or key of {name} repeats", n + 1); }
+            v.push((name.into(), key.into()));
+        }
+        Ok(v)
+    }
+
+    pub fn any(&self) -> bool { self.admin.is_some() || !self.users.is_empty() }
+
+    /// The sender of `auth` (an `Authorization` header), or None for a missing or wrong key.
+    pub fn who(&self, auth: &str) -> Option<Who> {
+        if !self.any() { return Some(Who { name: String::new(), id: 0, admin: true }); }
+        if self.admin.as_deref().is_some_and(|k| key_ok(auth, k)) { return Some(Who { name: "admin".into(), id: 0, admin: true }); }
+        // The id comes from the key, not its line, so a reloaded file with other lines gives no key another's id.
+        self.users.iter().find(|(_, k)| key_ok(auth, k)).map(|(n, k)| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            k.hash(&mut h);
+            Who { name: n.clone(), id: h.finish().max(1), admin: false }
+        })
+    }
+}
+
+/// GGUF models under `dir` and two folder levels below it, as (name relative to `dir` with `/` separators, path,
+/// bytes over all shards), sorted by name; see `models`.
+pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
+    let (mut files, mut dirs) = (Vec::new(), vec![(dir.to_path_buf(), 0)]);
+    while let Some((d, depth)) = dirs.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for p in rd.flatten().map(|e| e.path()) {
+            if p.is_dir() { if depth < 2 { dirs.push((p, depth + 1)); } continue; }
+            let id = p.strip_prefix(dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
+        }
+    }
+    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1)).collect();
+    out.sort();
+    out
+}
+
+/// Whether the GGUF at `p` is a model to load, not a file that only `--lora` (`general.type` "adapter") or
+/// `--draft-model` (a DFlash drafter) or `--mtp-model` (an MTP head) takes: the list leaves those out (issue #211).
+/// A file whose header does not read stays listed, so loading it says why.
+fn loads(p: &Path) -> bool {
+    let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
+    let s = |k| g.meta.get(k).and_then(|v| v.as_str());
+    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash") && !g.is_mtp_head()
+}
+
+/// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's
+/// own cache already hold, so the page offers them without a second download. Hub repos appear as
+/// `hf/<org>/<repo>/<file>` from the snapshot that `refs/main` names (else the newest one); llama.cpp's cache as
+/// `llama.cpp/<file>`.
+pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
+    let cache = env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
+    let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub"))).unwrap_or_else(|| cache.join("huggingface/hub"));
+    let mut out = hub_models(&hub);
+    let llama = env("LLAMA_CACHE").unwrap_or_else(|| cache.join("llama.cpp"));
+    out.extend(list_models(&llama).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
+    out
+}
+
+/// The models of a Hugging Face hub cache folder (`cached_models`).
+pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
+    let mut out = Vec::new();
+    for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
+        let snaps = repo.join("snapshots");
+        let snap = std::fs::read_to_string(repo.join("refs/main")).ok().map(|h| snaps.join(h.trim())).filter(|p| p.is_dir())
+            .or_else(|| std::fs::read_dir(&snaps).ok()?.flatten().map(|e| e.path())
+                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+        let Some(snap) = snap else { continue };
+        out.extend(list_models(&snap).into_iter().map(|(id, p, n)| (format!("hf/{}/{id}", name.replacen("--", "/", 1)), p, n)));
+    }
+    out
+}
+
+/// Whether an error is a GPU failure no later request can recover from: a lost Vulkan device, or a CUDA error that
+/// leaves the context unusable (the CUDA documentation: "the process must be terminated and relaunched"). It looks
+/// only at the backend's typed error in the chain, never at message text: an error message can quote request data.
+pub fn gpu_dead(err: &anyhow::Error) -> bool {
+    use cudarc::driver::sys::CUresult as C;
+    err.chain().any(|e| e.is::<GpuLost>() || e.downcast_ref::<ash::vk::Result>() == Some(&ash::vk::Result::ERROR_DEVICE_LOST)
+        || e.downcast_ref::<cudarc::driver::DriverError>().is_some_and(|d| matches!(d.0, C::CUDA_ERROR_ILLEGAL_ADDRESS
+            | C::CUDA_ERROR_LAUNCH_FAILED | C::CUDA_ERROR_ECC_UNCORRECTABLE | C::CUDA_ERROR_HARDWARE_STACK_ERROR
+            | C::CUDA_ERROR_ILLEGAL_INSTRUCTION | C::CUDA_ERROR_MISALIGNED_ADDRESS | C::CUDA_ERROR_INVALID_ADDRESS_SPACE
+            | C::CUDA_ERROR_INVALID_PC | C::CUDA_ERROR_CONTEXT_IS_DESTROYED)))
+}
+
+/// Marks a copy of an error that was `gpu_dead` (`copy_err`).
+#[derive(Debug)]
+pub struct GpuLost;
+impl std::fmt::Display for GpuLost { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("GPU device lost") } }
+impl std::error::Error for GpuLost {}
+
+/// A copy of `err` for each of several waiting requests (`anyhow::Error` is not `Clone`): its text, and still `gpu_dead`.
+pub fn copy_err(err: &anyhow::Error) -> anyhow::Error {
+    let text = format!("{err:#}");
+    if gpu_dead(err) { anyhow::Error::new(GpuLost).context(text) } else { anyhow::anyhow!(text) }
+}
+
+/// After `gpu_dead` the server exits with status 1, so a service manager restarts it (`Restart=on-failure`) instead of
+/// every later request failing on a server that looks healthy.
+pub fn exit_if_gpu_dead(err: &anyhow::Error) {
+    if gpu_dead(err) {
+        crate::say!("the GPU device is lost and this process cannot use it again: exiting with status 1 (restart the server)");
+        std::process::exit(1);
+    }
+}
+
+/// A projector filename (`mmproj*`, `*-mmproj.gguf`), matching `vision::is_mmproj` without reading the header.
+fn is_mmproj_name(name: &str) -> bool { name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-") }
+
+/// The models among files given as (name, bytes): .gguf files, complete split models once by their first shard
+/// with the bytes of their shards, vision projectors (`mmproj*`, `*-mmproj.gguf`) left out.
+pub fn models(files: &[(String, u64)]) -> Vec<(String, u64)> {
+    let sizes: std::collections::HashMap<&str, u64> = files.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
+    files.iter().filter(|(n, _)| n.ends_with(".gguf") && !is_mmproj_name(n.rsplit('/').next().unwrap_or(n)))
+        .filter_map(|(n, b)| match shard_parts(n) {
+            Some((stem, 1, total)) if total > 0 && total as usize <= files.len() => {
+                (1..=total).try_fold(0u64, |bytes, i| {
+                    sizes.get(format!("{stem}-{i:05}-of-{total:05}.gguf").as_str())
+                        .and_then(|part| bytes.checked_add(*part))
+                }).map(|bytes| (n.clone(), bytes))
+            }
+            Some(_) => None,
+            None => Some((n.clone(), *b)),
+        }).collect()
+}
+
+/// "dir/name-00002-of-00003.gguf" gives ("dir/name", 2).
+pub fn shard(n: &str) -> Option<(&str, u32)> {
+    shard_parts(n).map(|(stem, i, _)| (stem, i))
+}
+
+fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
+    let (head, total) = n.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (stem, i) = head.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(total) || !digits(i) { return None; }
+    Some((stem, i.parse().ok()?, total.parse().ok()?))
+}
+
+/// The parts of an OpenAI chat completion request that strata uses. Sampling fields left out fall back to the
+/// server's flags (greedy by default).
+pub struct ChatRequest {
+    pub messages: Vec<Msg>,
+    /// Tool definitions as the template prints them (`chat::tool_def`).
+    pub tools: Vec<Json>,
+    /// Whether to look for tool calls in the reply (`tool_choice` other than "none"). "required" and a named
+    /// function are not enforced: the model may still answer in text.
+    pub tool_calls: bool,
+    pub max_tokens: Option<usize>,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub think: Option<bool>,
+    /// Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or float in `[0.0, 0.99]`).
+    pub reasoning_effort: Option<String>,
+    /// Maximum tokens allowed inside `<think>` before forcing `</think>\n\n` (0 = unlimited).
+    pub thinking_budget: Option<usize>,
+    /// `chat_template_kwargs.preserve_thinking`; the server's `--preserve-thinking` when absent.
+    pub preserve_thinking: Option<bool>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    /// llama.cpp server names: the repeat penalty and how many of the reply's last tokens it looks at.
+    pub repeat_penalty: Option<f32>,
+    pub penalty_last_n: Option<i32>,
+    /// DRY sampler (llama.cpp server names): multiplier, base, allowed length.
+    pub dry_multiplier: Option<f32>,
+    pub dry_base: Option<f32>,
+    pub dry_allowed_length: Option<usize>,
+    pub seed: Option<u64>,
+    /// The reply ends before the first of these strings (`stop`).
+    pub stop: Vec<String>,
+    /// `logit_bias`, and a GBNF `grammar` the reply must follow (see `crate::grammar`).
+    pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
+    pub grammar: Option<std::sync::Arc<crate::grammar::Grammar>>,
+    /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
+    pub head_sent: bool,
+}
+
+pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
+    let v: Value = serde_json::from_slice(body)?;
+    // Messages and tools are read again in key order: the template prints tools and call arguments as given.
+    let j: Json = serde_json::from_slice(body)?;
+    let Json::Arr(msgs) = j.get("messages") else { bail!("missing messages") };
+    let messages = msgs.iter().map(Msg::from_json).collect::<anyhow::Result<Vec<_>>>()?;
+    if messages.is_empty() { bail!("no messages"); }
+    let tools = match j.get("tools") {
+        Json::Null => vec![],
+        Json::Arr(a) => a.iter().map(tool_def).collect::<anyhow::Result<_>>()?,
+        _ => bail!("tools must be an array"),
+    };
+    let tool_calls = match &v["tool_choice"] {
+        Value::Null => true,
+        Value::String(s) if ["auto", "required", "none"].contains(&s.as_str()) => s != "none",
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => true,
+        _ => bail!("tool_choice must be \"auto\", \"required\", \"none\" or a function"),
+    };
+    // Optional fields: absent or null means the default, anything else must be valid.
+    let int = |k: &str, min: u64| match &v[k] {
+        Value::Null => Ok(None),
+        x => x.as_u64().filter(|&n| n >= min).map(Some).with_context(|| format!("{k} must be an integer >= {min}")),
+    };
+    let num = |k: &str, ok: fn(f64) -> bool, want: &str| match &v[k] {
+        Value::Null => Ok(None),
+        x => x.as_f64().filter(|&f| ok(f)).map(|f| Some(f as f32)).with_context(|| format!("{k} must be {want}")),
+    };
+    let max_tokens = int("max_completion_tokens", 1)?.or(int("max_tokens", 1)?).map(|n| n as usize);
+    if int("n", 1)?.is_some_and(|n| n != 1) { bail!("only n = 1 is supported"); }
+    let stop = match &v["stop"] {
+        Value::Null => Some(vec![]),
+        Value::String(s) => Some(vec![s.clone()]),
+        Value::Array(a) => a.iter().map(|s| s.as_str().map(str::to_owned)).collect(),
+        _ => None,
+    }.context("stop must be a string or an array of strings")?.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    // Hold checks every prefix of every stop string at each token, so both are bounded.
+    if stop.len() > 16 || stop.iter().any(|s| s.len() > 256) { bail!("stop takes at most 16 strings of at most 256 bytes"); }
+    let grammar = match &v["grammar"] {
+        Value::Null => None,
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::String(s) => Some(std::sync::Arc::new(crate::grammar::Grammar::parse(s)?)),
+        _ => bail!("grammar must be a string"),
+    };
+    let grammar = match crate::grammar::response_format(&{
+        #[derive(serde::Deserialize)]
+        struct R { #[serde(default)] response_format: Option<crate::grammar::Json> }
+        serde_json::from_slice::<R>(body)?.response_format.unwrap_or(crate::grammar::Json::Leaf(Value::Null))
+    })? {
+        Some(g) if grammar.is_none() => Some(std::sync::Arc::new(g)),
+        Some(_) => bail!("grammar and response_format do not go together"),
+        None => grammar,
+    };
+    // A grammar is for the answer: thinking is off unless the request turns it on, and then the grammar holds from
+    // `</think>` on (`Constraint::after_think`).
+    let think = v["chat_template_kwargs"]["enable_thinking"].as_bool().or(grammar.as_ref().map(|_| false));
+    let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
+    let raw_effort = if !v["reasoning_effort"].is_null() {
+        &v["reasoning_effort"]
+    } else {
+        &v["chat_template_kwargs"]["reasoning_effort"]
+    };
+    let reasoning_effort = match raw_effort {
+        Value::Null => None,
+        // "off" is Qwen4's name for "none"; the other families know only "none".
+        Value::String(s) => Some(match s.trim() { "off" => "none", t => t }.to_string()),
+        Value::Number(n) => {
+            let f = n.as_f64().context("reasoning_effort must be a finite number")?;
+            Some(if f == 0.0 { "0".into() } else { format!("{f}") })
+        }
+        _ => bail!("reasoning_effort must be a string or a number"),
+    };
+    // `reasoning_effort: "none"` turns thinking off for every family, not only those whose template reads it.
+    let think = think.or((reasoning_effort.as_deref() == Some("none")).then_some(false));
+    let thinking_budget = match int("thinking_budget", 0)? {
+        Some(n) => Some(n as usize),
+        None => match &v["chat_template_kwargs"]["thinking_budget"] {
+            Value::Null => None,
+            x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
+        },
+    };
+    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+        preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
+        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
+        top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
+        min_p: num("min_p", |f| (0.0..=1.0).contains(&f), "a number in [0, 1]")?,
+        presence_penalty: num("presence_penalty", |f| (-2.0..=2.0).contains(&f), "a number in [-2, 2]")?,
+        frequency_penalty: num("frequency_penalty", |f| (-2.0..=2.0).contains(&f), "a number in [-2, 2]")?,
+        repeat_penalty: num("repeat_penalty", |f| f > 0.0 && f <= 5.0, "a number in (0, 5]")?,
+        penalty_last_n: match &v["penalty_last_n"] {
+            Value::Null => None,
+            x => Some(x.as_i64().and_then(|n| i32::try_from(n).ok()).context("penalty_last_n must be an integer")?),
+        },
+        dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
+        dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
+        dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+}
+
+impl ChatRequest {
+    /// `serve --reasoning-effort`: the effort of a request that names none; skipped when the request turned thinking
+    /// off (`enable_thinking: false`, Anthropic `thinking.type: "disabled"`, or a grammar), and a default of "none",
+    /// "off", or 0 does not turn off a request that explicitly asked for thinking.
+    pub fn default_effort(&mut self, effort: Option<&str>) {
+        if self.reasoning_effort.is_some() || self.think == Some(false) { return; }
+        let Some(e) = effort else { return };
+        let e = if e == "off" { "none" } else { e };
+        let off = e == "none" || e.parse::<f32>().is_ok_and(|n| n == 0.0);
+        if off && self.think == Some(true) { return; }
+        self.reasoning_effort = Some(e.to_string());
+        if e == "none" { self.think = Some(false); }
+    }
+
+    /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
+    /// agent apps) that send their own temperature or top_p and cannot be told not to.
+    pub fn drop_sampling(&mut self) {
+        (self.temperature, self.top_k, self.top_p, self.min_p, self.presence_penalty, self.frequency_penalty, self.repeat_penalty,
+            self.penalty_last_n, self.dry_multiplier, self.dry_base, self.dry_allowed_length) = Default::default();
+    }
+}
+
+/// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
+/// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct Stats {
+    /// The loaded model's name, or the one loading.
+    pub model: Option<String>,
+    /// The file name of `model` without `.gguf`, which `--alias` hides.
+    #[serde(skip)]
+    pub file: String,
+    pub loading: bool,
+    /// `--auto-unload` freed `model`; a chat request loads it again.
+    pub unloaded: bool,
+    /// "cuda", "vulkan" or "cpu", and the GPU's name.
+    pub backend: String,
+    pub device: String,
+    pub ctx: usize,
+    #[serde(skip)]
+    pub ctx_train: Option<u64>,
+    /// Requests decoded at once (`--parallel`).
+    pub slots: usize,
+    /// The loaded model answers one request at a time outside the main engine (`Queued` applies).
+    #[serde(skip)]
+    pub own: bool,
+    /// The `reasoning_effort` levels the loaded model honours, for `/v1/models`' meta and the page's think dropdown;
+    /// empty while a model loads or none is loaded.
+    #[serde(skip)]
+    pub efforts: Vec<String>,
+    /// Device memory in use and in total, measured after the load and after each request.
+    pub vram: Option<(u64, u64)>,
+    /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
+    pub ram_cap: Option<u64>,
+    /// MoE expert cache hits and misses, and speculative drafts tried and accepted, since the model loaded.
+    pub experts: Option<(u64, u64)>,
+    pub drafts: Option<(u64, u64)>,
+    /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
+    #[serde(skip)]
+    pub draft_kind: Option<&'static str>,
+    /// Replies being generated, and their tokens so far.
+    pub busy: usize,
+    pub live_tokens: usize,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    /// The latest requests, oldest first (at most 40).
+    pub recent: std::collections::VecDeque<Last>,
+}
+
+/// One answered chat request.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct Last {
+    /// Unix time in seconds when it started.
+    pub at: u64,
+    pub model: String,
+    /// Prompt tokens: the system part, reused from the previous request (cached, which includes the system part
+    /// when it was kept) and in total; reply tokens.
+    pub system_tokens: usize,
+    pub cached_tokens: usize,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    /// Prefill (up to the first token) and decode times in milliseconds.
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub finish: String,
+}
+
+/// Totals of answered chat requests for one model or one API key, kept across server runs (`rustingstrata stats`).
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Totals {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    /// Unix seconds of the first and the latest request.
+    pub first: u64,
+    pub last: u64,
+}
+
+/// The file behind `rustingstrata stats`: totals by model and by key name ("open" without `--api-keys`).
+#[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub models: std::collections::BTreeMap<String, Totals>,
+    pub keys: std::collections::BTreeMap<String, Totals>,
+}
+
+impl Totals {
+    fn add(&mut self, l: &Last) {
+        if self.requests == 0 { self.first = l.at; }
+        self.requests += 1;
+        self.prompt_tokens += l.prompt_tokens as u64;
+        self.cached_tokens += l.cached_tokens as u64;
+        self.completion_tokens += l.completion_tokens as u64;
+        self.prefill_ms += l.prefill_ms;
+        self.decode_ms += l.decode_ms;
+        self.last = l.at;
+    }
+}
+
+impl Usage {
+    pub fn load(path: &Path) -> anyhow::Result<Usage> {
+        match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Usage::default()),
+            Err(e) => Err(e).with_context(|| format!("{}", path.display())),
+        }
+    }
+
+    /// Adds one request to `path` (written to a temporary file and renamed, so a crash leaves the old totals).
+    // ponytail: read-modify-write per request under a process lock; two servers sharing the file can lose counts.
+    pub fn add(path: &Path, key: &str, l: &Last) -> anyhow::Result<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut u = Usage::load(path)?;
+        u.models.entry(l.model.clone()).or_default().add(l);
+        u.keys.entry(key.to_string()).or_default().add(l);
+        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&u)?)?;
+        Ok(std::fs::rename(&tmp, path)?)
+    }
+
+    /// The table `rustingstrata stats` prints.
+    pub fn table(&self) -> String {
+        let n = |v: u64| match v {
+            v if v >= 1_000_000_000 => format!("{:.2}B", v as f64 / 1e9),
+            v if v >= 1_000_000 => format!("{:.2}M", v as f64 / 1e6),
+            v if v >= 10_000 => format!("{:.1}k", v as f64 / 1e3),
+            v => v.to_string(),
+        };
+        let rate = |t: u64, ms: f64| if ms > 0.0 { format!("{:.1}", t as f64 * 1e3 / ms) } else { "-".into() };
+        let mut s = String::new();
+        for (title, m) in [("model", &self.models), ("key", &self.keys)] {
+            let w = m.keys().map(|k| k.chars().count()).max().unwrap_or(0).max(title.len());
+            s += &format!("{title:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>13}  {:>12}  {:<10}  {:<10}\n",
+                "requests", "prompt", "cached", "output", "total", "prefill tok/s", "decode tok/s", "first", "last");
+            let mut all = Totals::default();
+            for (k, t) in m {
+                s += &format!("{k:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>13}  {:>12}  {:<10}  {:<10}\n",
+                    t.requests, n(t.prompt_tokens), n(t.cached_tokens), n(t.completion_tokens), n(t.prompt_tokens + t.completion_tokens),
+                    rate(t.prompt_tokens - t.cached_tokens.min(t.prompt_tokens), t.prefill_ms), rate(t.completion_tokens, t.decode_ms),
+                    date(t.first), date(t.last));
+                all.requests += t.requests;
+                all.prompt_tokens += t.prompt_tokens;
+                all.cached_tokens += t.cached_tokens;
+                all.completion_tokens += t.completion_tokens;
+            }
+            if m.len() > 1 {
+                s += &format!("{:<w$}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}\n", "all", all.requests, n(all.prompt_tokens),
+                    n(all.cached_tokens), n(all.completion_tokens), n(all.prompt_tokens + all.completion_tokens));
+            }
+            s += "\n";
+        }
+        s
+    }
+}
+
+/// `YYYY-MM-DD` (UTC) of Unix seconds.
+fn date(secs: u64) -> String {
+    // Days to civil date (Howard Hinnant's algorithm).
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + (m <= 2) as i64)
+}
+
+#[cfg(test)]
+mod usage_tests {
+    /// `--cors-origin`: a listed origin is echoed, `*` allows any, another origin gets no CORS lines.
+    #[test]
+    fn cors_origins() {
+        let list = ["http://a.example".to_string(), "http://b.example".into()];
+        let l = super::cors_lines_for(&list, "http://b.example", "x-stainless-os");
+        assert!(l.starts_with("Access-Control-Allow-Origin: http://b.example\r\n") && l.contains("x-api-key, x-stainless-os\r\n") && l.contains("Vary: Origin"));
+        assert!(super::cors_lines_for(&list, "http://evil.example", "").is_empty());
+        assert!(super::cors_lines_for(&list, "", "").is_empty());
+        assert!(super::cors_lines_for(&["*".into()], "", "").starts_with("Access-Control-Allow-Origin: *\r\n"));
+    }
+
+    #[test]
+    fn slot_file_names_stay_in_the_folder() {
+        for f in ["a.bin", "slot_0-save.bin", "x"] { assert!(super::plain_file_name(f), "{f}"); }
+        for f in ["", ".", "..", "../x", "a/b", "a\\b", ".hidden", "c:x", "a b", "\u{e9}"] { assert!(!super::plain_file_name(f), "{f}"); }
+    }
+
+    use super::{Last, Usage, date};
+
+    #[test]
+    fn usage_adds_and_persists() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1795728053), "2026-11-26");
+        assert_eq!(date(951782400), "2000-02-29");
+        let p = std::env::temp_dir().join(format!("strata-usage-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let l = |at, model: &str| Last { at, model: model.into(), prompt_tokens: 100, cached_tokens: 40, completion_tokens: 20,
+            prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
+        Usage::add(&p, "open", &l(10, "a")).unwrap();
+        Usage::add(&p, "open", &l(20, "a")).unwrap();
+        Usage::add(&p, "bob", &l(30, "b")).unwrap();
+        let u = Usage::load(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let a = &u.models["a"];
+        assert_eq!((a.requests, a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.first, a.last), (2, 200, 80, 40, 10, 20));
+        assert_eq!((u.keys["open"].requests, u.keys["bob"].requests, u.models["b"].first), (2, 1, 30));
+        let t = u.table();
+        // 120 new prompt tokens in 120 ms, 40 reply tokens in 800 ms.
+        assert!(t.lines().any(|r| r.starts_with("a ") && r.contains(" 1000.0 ") && r.contains(" 50.0 ")), "{t}");
+        assert!(t.lines().any(|r| r.starts_with("all ")), "{t}");
+    }
+}
+
+impl Stats {
+    pub fn record(&mut self, l: Last) {
+        self.requests += 1;
+        self.prompt_tokens += l.prompt_tokens as u64;
+        self.cached_tokens += l.cached_tokens as u64;
+        self.completion_tokens += l.completion_tokens as u64;
+        if self.recent.len() == 40 { self.recent.pop_front(); }
+        self.recent.push_back(l);
+    }
+
+    /// Adds one request's speculative draft counts to the loaded model's cumulative `drafts`.
+    pub fn add_drafts(&mut self, kind: &'static str, proposed: u64, accepted: u64) {
+        if proposed == 0 { return; }
+        let accepted = accepted.min(proposed);
+        let (p, a) = self.drafts.unwrap_or((0, 0));
+        self.drafts = Some((p.saturating_add(proposed), a.saturating_add(accepted)));
+        self.draft_kind = Some(kind);
+    }
+
+    /// The stats in Prometheus text format, with `waiting` requests open besides the scrape.
+    pub fn prometheus(&self, waiting: usize, uptime_s: u64) -> String {
+        let mut s = String::new();
+        let mut m = |name: &str, kind: &str, help: &str, v: u64| {
+            s += &format!("# HELP strata_{name} {help}\n# TYPE strata_{name} {kind}\nstrata_{name} {v}\n");
+        };
+        m("up", "gauge", "1 when a model is loaded and not loading.", (self.model.is_some() && !self.loading) as u64);
+        m("slots", "gauge", "Requests generated at once (--parallel).", self.slots as u64);
+        m("busy", "gauge", "Replies being generated.", self.busy as u64);
+        m("waiting", "gauge", "Requests being read, generated or queued.", waiting as u64);
+        m("uptime_seconds", "counter", "Seconds since the server started.", uptime_s);
+        m("requests_total", "counter", "Chat requests answered since start.", self.requests);
+        m("prompt_tokens_total", "counter", "Prompt tokens of answered requests.", self.prompt_tokens);
+        m("cached_prompt_tokens_total", "counter", "Prompt tokens reused from earlier requests.", self.cached_tokens);
+        m("completion_tokens_total", "counter", "Reply tokens of answered requests.", self.completion_tokens);
+        if let Some((u, t)) = self.vram {
+            m("vram_used_bytes", "gauge", "Device memory in use.", u);
+            m("vram_total_bytes", "gauge", "Device memory in total.", t);
+        }
+        if let Some(c) = self.ram_cap {
+            m("ram_cap_bytes", "gauge", "Host RAM cap (total minus margin, or --max-ram).", c);
+        }
+        if let Some((h, x)) = self.experts {
+            m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
+            m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
+        }
+        s
+    }
+
+    /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
+    pub fn unload(&mut self, model: Option<String>) {
+        let recent = std::mem::take(&mut self.recent);
+        *self = Stats { loading: model.is_some(), model, requests: self.requests, prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens, completion_tokens: self.completion_tokens, recent, ..Default::default() };
+    }
+}
+
+/// This machine's memory and CPU use and this process's resident memory, as JSON for the chat page. CPU use is
+/// over the time since the previous call. Linux and Windows; elsewhere only the thread count.
+pub fn system() -> Value {
+    static PREV: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+    let mut v = serde_json::json!({"threads": std::thread::available_parallelism().map_or(0, |n| n.get())});
+    // (busy, total) CPU time since boot, in any unit.
+    let cpu_pct = |busy: u64, total: u64| -> Value {
+        let mut p = PREV.lock().unwrap();
+        let (db, dt) = (busy.saturating_sub(p.0), total.saturating_sub(p.1));
+        *p = (busy, total);
+        if dt > 0 { (100.0 * db as f64 / dt as f64).into() } else { Value::Null }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        let kb = |s: &str, k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|n| n << 10);
+        if let Some(l) = read("/proc/stat").lines().next() {
+            let n: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            if n.len() >= 5 { let total = n.iter().take(8).sum::<u64>(); v["cpu_pct"] = cpu_pct(total - n[3] - n[4], total); }
+        }
+        let m = read("/proc/meminfo");
+        if let (Some(t), Some(a)) = (kb(&m, "MemTotal:"), kb(&m, "MemAvailable:")) { (v["ram_total"], v["ram_used"]) = (t.into(), (t - a).into()); }
+        if let Some(r) = kb(&read("/proc/self/status"), "VmRSS:") { v["rss"] = r.into(); }
+        if let Some(n) = read("/proc/cpuinfo").lines().find_map(|l| l.strip_prefix("model name")?.split_once(':').map(|x| x.1.trim().to_string())) { v["cpu"] = n.into(); }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStatus { len: u32, load: u32, total: u64, avail: u64, rest: [u64; 5] }
+        #[repr(C)]
+        struct ProcMem { cb: u32, faults: u32, peak: usize, ws: usize, rest: [usize; 6] }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+            fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(p: isize, m: *mut ProcMem, cb: u32) -> i32;
+        }
+        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { (v["ram_total"], v["ram_used"]) = (m.total.into(), (m.total - m.avail).into()); }
+        let (mut i, mut k, mut u) = (0, 0, 0);
+        // Kernel time includes idle time.
+        if unsafe { GetSystemTimes(&mut i, &mut k, &mut u) } != 0 { v["cpu_pct"] = cpu_pct(k + u - i, k + u); }
+        let mut p = ProcMem { cb: size_of::<ProcMem>() as u32, faults: 0, peak: 0, ws: 0, rest: [0; 6] };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, size_of::<ProcMem>() as u32) } != 0 { v["rss"] = (p.ws as u64).into(); }
+        if let Ok(n) = std::env::var("PROCESSOR_IDENTIFIER") { v["cpu"] = n.into(); }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = cpu_pct;
+    v
+}
+
+/// llama.cpp's `POST /tokenize`: `{"content", "add_special", "with_pieces"}` to `{"tokens": [id, ...]}`, or with
+/// pieces `{"tokens": [{"id", "piece"}, ...]}`, a piece being a string, or its bytes when it is not whole UTF-8.
+pub fn tokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Result<Value> {
+    let v: Value = serde_json::from_slice(body)?;
+    let content = v["content"].as_str().context("content: a string is required")?;
+    let flag = |k: &str| -> anyhow::Result<bool> { Ok(match &v[k] { Value::Null => false, x => x.as_bool().with_context(|| format!("{k}: not a boolean"))? }) };
+    let ids = tok.encode_special(content, flag("add_special")?)?;
+    if !flag("with_pieces")? { return Ok(serde_json::json!({"tokens": ids})); }
+    let tokens: Vec<Value> = ids.iter().map(|&id| {
+        let b = tok.token_bytes(id);
+        let piece = match std::str::from_utf8(b) { Ok(s) => Value::from(s), Err(_) => Value::from(b.to_vec()) };
+        serde_json::json!({"id": id, "piece": piece})
+    }).collect();
+    Ok(serde_json::json!({"tokens": tokens}))
+}
+
+/// llama.cpp's `POST /detokenize`: `{"tokens": [id, ...]}` to `{"content": text}`.
+pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Result<Value> {
+    let v: Value = serde_json::from_slice(body)?;
+    let ids = match &v["tokens"] {
+        Value::Null => vec![],
+        Value::Array(a) => a.iter().map(|t| t.as_u64().filter(|&t| (t as usize) < tok.vocab_size()).map(|t| t as u32)
+            .with_context(|| format!("tokens: {t} is not a token id"))).collect::<anyhow::Result<Vec<_>>>()?,
+        _ => bail!("tokens: an array of ids is required"),
+    };
+    Ok(serde_json::json!({"content": tok.decode(&ids)?}))
+}
+
+/// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
+/// `chat_request` reads: the system blocks become a system message, `tool_use` blocks tool calls, `tool_result`
+/// blocks tool messages, and `thinking: {"type": "enabled"}` / `{"type": "disabled"}` turns thinking on / off.
+/// Images and server tools are dropped.
+pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let j: Json = serde_json::from_slice(body)?;
+    let s = |x: &str| Json::Str(x.into());
+    let obj = |v: Vec<(&str, Json)>| Json::Obj(v.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    // A string, or the text of an array of blocks.
+    let text = |c: &Json| match c {
+        Json::Str(t) => t.clone(),
+        Json::Arr(a) => a.iter().filter(|b| b.get("type").as_str() == Some("text")).filter_map(|b| b.get("text").as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    let mut msgs = vec![];
+    let sys = text(j.get("system"));
+    if !sys.is_empty() { msgs.push(obj(vec![("role", s("system")), ("content", Json::Str(sys))])); }
+    let Json::Arr(ms) = j.get("messages") else { bail!("missing messages") };
+    for m in ms {
+        let role = m.get("role").as_str().context("message without role")?;
+        let blocks = match m.get("content") { Json::Str(t) => vec![obj(vec![("type", s("text")), ("text", s(t))])], Json::Arr(a) => a.clone(), _ => bail!("bad content") };
+        let (mut texts, mut calls, mut reasoning, mut images) = (vec![], vec![], String::new(), vec![]);
+        for b in &blocks {
+            match (role, b.get("type").as_str().unwrap_or("")) {
+                (_, "text") => texts.push(b.get("text").as_str().unwrap_or("").to_string()),
+                (_, "image") => {
+                    let src = b.get("source");
+                    let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
+                        (src.get("type").as_str() == Some("base64")).then(|| {
+                            format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
+                        })
+                    });
+                    if let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) {
+                        images.push(obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", Json::Str(url))]))]));
+                    }
+                }
+                ("assistant", "thinking") => reasoning += b.get("thinking").as_str().unwrap_or(""),
+                ("assistant", "tool_use") => calls.push(obj(vec![("id", b.get("id").clone()), ("type", s("function")),
+                    ("function", obj(vec![("name", b.get("name").clone()), ("arguments", b.get("input").clone())]))])),
+                ("user", "tool_result") => {
+                    let mut c = text(b.get("content"));
+                    if matches!(b.get("is_error"), Json::Bool(true)) { c = format!("Error: {c}"); }
+                    msgs.push(obj(vec![("role", s("tool")), ("tool_call_id", b.get("tool_use_id").clone()), ("content", Json::Str(c))]));
+                }
+                _ => {}
+            }
+        }
+        if role == "assistant" {
+            let mut a = vec![("role", s("assistant")), ("content", Json::Str(texts.join("\n")))];
+            if !reasoning.is_empty() { a.push(("reasoning_content", Json::Str(reasoning))); }
+            if !calls.is_empty() { a.push(("tool_calls", Json::Arr(calls))); }
+            msgs.push(obj(a));
+        } else if !texts.is_empty() || !images.is_empty() {
+            let mut content: Vec<Json> = texts.into_iter().map(|t| obj(vec![("type", s("text")), ("text", Json::Str(t))])).collect();
+            content.extend(images);
+            msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(content))]));
+        }
+    }
+    let mut out = vec![("messages", Json::Arr(msgs))];
+    if let Json::Arr(ts) = j.get("tools") {
+        // Server tools (web search and the like) have a type other than "custom" and no input_schema.
+        let ts = ts.iter().filter(|t| !matches!(t.get("input_schema"), Json::Null)).map(|t| obj(vec![("type", s("function")),
+            ("function", obj(vec![("name", t.get("name").clone()), ("description", t.get("description").clone()), ("parameters", t.get("input_schema").clone())]))]));
+        out.push(("tools", Json::Arr(ts.collect())));
+    }
+    match j.get("tool_choice").get("type").as_str() {
+        Some("any") => out.push(("tool_choice", s("required"))),
+        Some("none") => out.push(("tool_choice", s("none"))),
+        Some("tool") => out.push(("tool_choice", obj(vec![("type", s("function")), ("function", obj(vec![("name", j.get("tool_choice").get("name").clone())]))]))),
+        _ => {}
+    }
+    for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
+        if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
+    }
+    match j.get("thinking").get("type").as_str() {
+        Some("enabled") => {
+            out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
+            if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
+                out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
+            }
+        }
+        // Without this the server default (`--think`) applies, and a client could not turn thinking off.
+        Some("disabled") => out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(false))]))),
+        _ => {}
+    }
+    Ok(obj(out).dump().into_bytes())
+}
+
+#[cfg(test)]
+mod messages_tests {
+    use super::messages_body;
+
+    /// `serve --reasoning-effort` fills only a request that names no effort; "none" also turns thinking off.
+    #[test]
+    fn server_default_effort() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("xhigh"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("xhigh"), None));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"}"#);
+        q.default_effort(Some("xhigh"));
+        assert_eq!(q.reasoning_effort.as_deref(), Some("low"));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("none"));
+        assert_eq!(q.think, Some(false));
+        // "off" is "none", from the flag and from a request (Inkling 2 and Kolibri know only "none").
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("off"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("none"), Some(false)));
+        let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#);
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("none"), Some(false)));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(None);
+        assert_eq!((q.reasoning_effort, q.think), (None, None));
+    }
+
+    /// `--reasoning-effort` must not re-enable thinking on requests that disabled it (`enable_thinking: false`,
+    /// Anthropic `thinking.type: "disabled"`, or `response_format`/`grammar`), and `--reasoning-effort none|off|0`
+    /// must not override an explicit `enable_thinking: true` or Anthropic `thinking.type: "enabled"`.
+    #[test]
+    fn server_default_effort_respects_request_thinking_switch() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let anth = |b: &str| super::chat_request(&messages_body(b.as_bytes()).unwrap()).unwrap();
+
+        // Request explicitly turns thinking off (or uses response_format without enable_thinking: true).
+        for mut q in [
+            req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#),
+            req(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#),
+            anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}"#),
+        ] {
+            q.default_effort(Some("high"));
+            assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(false)));
+            assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, true).unwrap(), "0");
+            assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "none");
+        }
+
+        // Request explicitly turns thinking on: server default none/off/0 must not force thinking back off.
+        for srv in ["none", "off", "0", "0.0"] {
+            for mut q in [
+                req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#),
+                anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":256}}"#),
+            ] {
+                q.default_effort(Some(srv));
+                assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(true)), "server default {srv}");
+                let (_, q4_think) = crate::chat::Template::Qwen4 { effort: None }.with_effort(q.reasoning_effort.as_deref(), q.think);
+                assert_eq!(q4_think, Some(true), "Qwen4 with server default {srv}");
+                assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, false).unwrap(), "0.9", "Inkling 2 with server default {srv}");
+                assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "Kolibri with server default {srv}");
+            }
+        }
+
+        // A non-zero server default still supplies the effort level when the request enables thinking.
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#);
+        q.default_effort(Some("low"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("low"), Some(true)));
+    }
+
+    /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
+    #[test]
+    fn thinking_turns_thinking_on_and_off() {
+        let mapped = |thinking: &str| {
+            let body = format!(r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":"hi"}}]{thinking}}}"#);
+            let v: serde_json::Value = serde_json::from_slice(&messages_body(body.as_bytes()).unwrap()).unwrap();
+            (v["chat_template_kwargs"]["enable_thinking"].clone(), v["thinking_budget"].clone())
+        };
+        assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
+        assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
+        assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::Stats;
+
+    /// `efforts` starts empty and stays out of the `GET /api/stats` JSON, so the page's panel is unchanged.
+    #[test]
+    fn efforts_stay_out_of_the_stats_json() {
+        let s = Stats::default();
+        assert!(s.efforts.is_empty());
+        assert!(serde_json::to_value(&s).unwrap().get("efforts").is_none());
+    }
+
+    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.
+    #[test]
+    fn unload_clears_efforts() {
+        let mut s = Stats::default();
+        s.efforts = vec!["none".into(), "low".into()];
+        s.unload(None);
+        assert!(s.efforts.is_empty());
+    }
+}

@@ -1,0 +1,9 @@
+/target
+
+/.omp
+/.claude/
+/AGENTS.md
+/CLAUDE.md
+/docs/LOOP_LOG.md
+/docs/superpowers/
+/DeepSeekAndGLMOptimizePlan.md

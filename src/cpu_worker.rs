@@ -1,0 +1,462 @@
+//! CPU side of the expert split, without per-layer stream syncs. For each MoE layer the GPU writes routing ids,
+//! weights, cache slots and (when some expert missed) the normed activation into host-mapped pinned memory, then
+//! raises the layer's request flag (on CUDA a layer with no miss raises only its skip flag). This worker spins on the
+//! flag, computes the missed experts with `cpu_moe`, writes their weighted sum back and raises the done flag, which the
+//! GPU combine kernel waits on only if the layer missed.
+
+use crate::model::Model;
+use crate::backend::{Backend, Buf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Word offsets inside one layer's mailbox. Flags sit on separate cache lines.
+pub const REQ: usize = 0;
+/// Tokens in the request (1 for decode, up to `TMAX` for a multi-token verify).
+pub const NTOK: usize = 1;
+/// Raised instead of REQ, with no data, when no expert of the layer missed (CUDA only; Vulkan raises REQ).
+pub const SKIP: usize = 2;
+/// Vulkan: the combine's verdict on its wait (0 open, 1 the worker answered, 2 gave up; see mb_wait.glsl).
+pub const VERDICT: usize = 8;
+pub const DONE: usize = 16;
+pub const IDS: usize = 32;
+
+/// Most tokens one request may carry (1 current + up to 16 speculative draft tokens).
+pub const TMAX: usize = 17;
+
+/// `--tail-skip R`, 0 = off: a CPU expert that every token of a request ranks at R or lower is neither read nor
+/// computed, and its weight is dropped (the other weights are not rescaled), as PolyStrata's route tail skip. Experts
+/// in VRAM always run. Process-wide, like `crate::ctx_limit`: set before the model loads.
+static TAIL_SKIP: AtomicUsize = AtomicUsize::new(0);
+/// CPU expert picks the workers saw while `--tail-skip` was on, and how many of them they dropped.
+static TAIL_PICKS: AtomicU64 = AtomicU64::new(0);
+static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
+
+/// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
+/// picks (token t at t * k); slot -1 is an expert on the CPU (-2: the GPU reads it from host memory). A CPU pick is
+/// dropped when its expert's best rank over the request's tokens is `rank` or lower (0-based within the token, by
+/// weight, ties by position): in a verify window an expert one token needs runs for all of them. GPU picks, and every
+/// pick at `rank` 0, are kept.
+pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
+    let mut keep = vec![true; kt];
+    if rank == 0 { return keep; }
+    let w = |j: usize| f32::from_bits(v[kt + j]);
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    let rank_of = |j: usize| { let t0 = j / k * k; (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count() };
+    let mut best = std::collections::HashMap::<u32, usize>::new();
+    for j in (0..kt).filter(|&j| cpu(j)) {
+        let r = rank_of(j);
+        best.entry(v[j]).and_modify(|b| *b = (*b).min(r)).or_insert(r);
+    }
+    for j in (0..kt).filter(|&j| cpu(j)) { keep[j] = best[&v[j]] < rank; }
+    keep
+}
+
+/// `tail_keep` with the rank in effect, counting the CPU picks it sees and drops.
+pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
+    let rank = TAIL_SKIP.load(Ordering::Relaxed);
+    let keep = tail_keep(v, kt, k, rank);
+    if rank > 0 {
+        let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
+        let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep[j])));
+        TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
+        TAIL_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+    }
+    keep
+}
+
+/// Token `t`'s CPU picks that run, as (expert, weight), and whether it had any CPU pick at all. A token whose CPU
+/// picks were all dropped still needs its result written, as zeros: the combine adds it whenever a slot missed.
+fn cpu_picks(v: &[u32], kt: usize, k: usize, t: usize, keep: &[bool]) -> (Vec<(usize, f32)>, bool) {
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    let sel = (t * k..(t + 1) * k).filter(|&j| cpu(j) && keep[j]).map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
+    (sel, (t * k..(t + 1) * k).any(cpu))
+}
+
+/// The end-of-run line for `--tail-skip`, when it was on and the CPU had experts to run.
+pub fn tail_skip_report() -> Option<String> {
+    let (picks, dropped) = (TAIL_PICKS.load(Ordering::Relaxed), TAIL_DROPPED.load(Ordering::Relaxed));
+    (picks > 0).then(|| format!("tail skip: {dropped} of {picks} CPU expert picks dropped ({:.1}%)", 100.0 * dropped as f64 / picks as f64))
+}
+
+/// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
+/// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
+pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+
+impl Mailbox {
+    pub fn new(k: usize, n: usize) -> Mailbox {
+        let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
+        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+    }
+}
+
+pub struct CpuWorker {
+    _mem: Buf,
+    host: usize,
+    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
+    pub dev: u64,
+    pub layout: Mailbox,
+    seq: u32,
+    layers: Vec<usize>,
+    tx: Option<mpsc::Sender<u32>>,
+    stop: Arc<AtomicBool>,
+    busy_ns: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CpuWorker {
+    /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
+    pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+        let c = &m.cfg;
+        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
+        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let (mem, host) = gpu.host_mailbox(len)?;
+        let (host, dev) = (host as usize, mem.addr());
+
+        let (tx, rx) = mpsc::channel::<u32>();
+        let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (st, bn) = (stop.clone(), busy_ns.clone());
+        let mp = m as *const Model as usize;
+        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let layers = moe_layers.clone();
+        // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
+        // worker reading experts from a cold drive would (tests the combines that give up).
+        let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
+        // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
+        // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
+        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
+        let mut threads = rayon::current_num_threads();
+        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+        if let Some(c) = &cores { threads = c.len(); pin_host(); }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
+            .thread_name(|i| format!("strata-experts-{i}"))
+            .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
+            .build()?;
+        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
+            let m = unsafe { &*(mp as *const Model) };
+            // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
+            // the reads in flight together instead of one page fault at a time per compute thread.
+            // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
+            // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
+            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
+            let fused_enabled = !m.w.g.moe.no_fused;
+            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
+                .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
+            let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
+            let mut route_words = Vec::new();
+            let mut selected = Vec::new();
+            let mut hidden_words = vec![0; m.cfg.n_embd];
+            let mut hidden = vec![0.0; m.cfg.n_embd];
+            let w = |i: usize| host as *mut u32 as usize + 4 * i;
+            while let Ok(seq) = rx.recv() {
+                for &il in &moe_layers {
+                    let b = il * lay.stride;
+                    let at = |o: usize| (w(b + o)) as *mut u32;
+                    // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
+                    // next token, so it did not wait for this one). Waiting for the old seq would hang.
+                    let req = || unsafe { at(REQ).read_volatile() };
+                    let skip = || unsafe { at(SKIP).read_volatile() };
+                    let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                    if r != seq { continue; }
+                    // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
+                    // acquire fence (no instruction on x86) would not keep them after the REQ load.
+                    fence(Ordering::SeqCst);
+                    let t0 = Instant::now();
+                    let rd = |o: usize| unsafe { at(o).read_volatile() };
+                    let nt = (rd(NTOK) as usize).clamp(1, TMAX);
+                    let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
+                    // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
+                    // uncached read (~130 us for one activation).
+                    route_words.resize((3 * kt).next_multiple_of(4), 0);
+                    unsafe { read_wc(at(IDS), &mut route_words) };
+                    let v = &route_words;
+                    let keep = tail_select(v, kt, k);
+                    // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
+                    if let Some(pre) = &pre {
+                        let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
+                        // Gate and up first: they are read first.
+                        if !missed.is_empty() { pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                            .filter_map(|s| m.w.layer(il, s).ok())
+                            .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
+                            .collect()); }
+                    }
+                    let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
+                    if nt > 1 {
+                        // A verify batch: one pass over each missed expert's weights for all of its tokens.
+                        let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+                        for t in 0..nt {
+                            let (sel, any) = cpu_picks(v, kt, k, t, &keep);
+                            if sel.is_empty() { if any { zero(t) } continue; }
+                            let mut h = vec![0u32; n];
+                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
+                            hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
+                            sels.push(sel);
+                            rows.push(t);
+                        }
+                        if !hs.is_empty() {
+                            let ys = crate::cpu_moe::experts_multi(m, il, &hs, &sels);
+                            for (y, &t) in ys.iter().zip(&rows) {
+                                unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                            }
+                        }
+                    } else {
+                        selected.clear();
+                        selected.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j])
+                            .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))));
+                        if selected.is_empty() {
+                            // Every CPU pick dropped: the combine still adds the result.
+                            if (0..k).any(|j| v[2 * kt + j] as i32 == -1) { zero(0) }
+                        } else {
+                            unsafe { read_wc(at(lay.h), &mut hidden_words) };
+                            for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                            let owned;
+                            let y = if fused[il] {
+                                decode_scratch.run(m, il, &hidden, &selected)
+                            } else {
+                                owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
+                                &owned
+                            };
+                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
+                        }
+                    }
+                    // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
+                    // mailbox through the BAR): y before DONE, and DONE out now.
+                    if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
+                    fence(Ordering::SeqCst);
+                    unsafe { at(DONE).write_volatile(seq) };
+                    fence(Ordering::SeqCst);
+                    bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+                }
+            }
+        }))?;
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+    }
+
+    /// Start a new token: returns the sequence number the GPU must publish with.
+    pub fn begin(&mut self) -> u32 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let _ = self.tx.as_ref().unwrap().send(self.seq);
+        self.seq
+    }
+
+    /// Routing of layer `il` from the last finished request, all its tokens: (expert id, routed weight, slot or -1).
+    pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
+        let b = il * self.layout.stride;
+        let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
+        let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
+        // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
+        let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
+        unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
+        (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+    }
+
+    /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
+    pub fn stalled_layer(&self) -> Option<usize> {
+        self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)
+    }
+
+    /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
+    /// combine can run again.
+    pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
+        let at = |o: usize| unsafe { (self.host as *mut u32).add(il * self.layout.stride + o) };
+        while unsafe { at(DONE).read_volatile() } != self.seq {
+            anyhow::ensure!(!self.thread.as_ref().is_some_and(|t| t.is_finished()), "the CPU expert worker stopped");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        unsafe { at(VERDICT).write_volatile(0) };
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Total time the worker spent computing experts.
+    pub fn busy(&self) -> Duration { Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed)) }
+}
+
+/// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
+/// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
+/// check, so a request the GPU never sends costs no core (#141).
+fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+
+fn first_sibling(cpu: usize) -> Option<usize> {
+    std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
+        .trim().split([',', '-']).next()?.parse().ok()
+}
+
+/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
+fn pin_cores(n: usize) -> Option<Vec<usize>> {
+    if !cfg!(target_os = "linux") { return None; }
+    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+        .filter(|&c| first_sibling(c) == Some(c)).collect();
+    (cores.len() > n).then(|| cores[1..=n].to_vec())
+}
+
+fn set_affinity(cpus: &[usize]) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" { fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32; }
+        let mut set = [0u64; 16];
+        for &c in cpus { if c < 1024 { set[c / 64] |= 1 << (c % 64); } }
+        sched_setaffinity(0, 128, set.as_ptr());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpus;
+}
+
+fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
+
+/// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
+fn pin_host() {
+    let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
+    let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
+    if !cpus.is_empty() { set_affinity(&cpus); }
+}
+
+fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
+    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
+    let t0 = Instant::now();
+    loop {
+        let r = req();
+        if r == seq || ahead(r) || ahead(skip()) { return Some(r); }
+        if stop.load(Ordering::Relaxed) { return None; }
+        if t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); } else { std::thread::sleep(Duration::from_micros(50)); }
+    }
+}
+
+/// `wait_req` on one thread of the current pool while the others spin until it returns (2 ms at most each), so the
+/// expert passes that follow start on awake threads instead of waking a sleeping pool on the critical path. On the
+/// Qwen3.8-Flash-Next Gyro file (RTX 3060, 6 threads) worker time went from ~10.4 to ~9.1 ms a token. A request
+/// already there skips the broadcast: the threads are still awake from the last layer.
+fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
+    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
+    let r = req();
+    if r == seq || ahead(r) || ahead(skip()) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }
+    let (done, out) = (AtomicBool::new(false), std::sync::Mutex::new(None));
+    rayon::broadcast(|ctx| {
+        if ctx.index() == 0 {
+            *out.lock().unwrap() = wait_req(seq, &req, &skip, stop);
+            done.store(true, Ordering::Release);
+        } else {
+            let t0 = Instant::now();
+            while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); }
+        }
+    });
+    out.into_inner().unwrap()
+}
+
+/// Copies `out.len()` (a multiple of 4) words from 16-byte aligned `p`. On write-combining memory (the Vulkan BAR
+/// mailbox) streaming loads fetch a whole 64-byte line per read instead of one uncached read per load.
+pub(crate) unsafe fn read_wc(p: *const u32, out: &mut [u32]) {
+    #[cfg(target_feature = "sse4.1")]
+    for (i, c) in out.chunks_exact_mut(4).enumerate() {
+        use std::arch::x86_64::*;
+        unsafe { _mm_storeu_si128(c.as_mut_ptr() as *mut __m128i, _mm_stream_load_si128(p.add(4 * i) as *const __m128i)) };
+    }
+    #[cfg(not(target_feature = "sse4.1"))]
+    unsafe { std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len()) };
+}
+
+impl Drop for CpuWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.tx = None;
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    /// A request that never comes (#141): after 2 ms of spinning the wait naps, so it checks the word a few
+    /// thousand times a second instead of millions.
+    #[test]
+    fn a_wait_for_a_request_that_never_comes_naps() {
+        let (stop, checks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (st, ch) = (stop.clone(), checks.clone());
+        let t = std::thread::spawn(move || wait_req(5, || { ch.fetch_add(1, Ordering::Relaxed); 4 }, || 0, &st));
+        std::thread::sleep(Duration::from_millis(30));
+        let a = checks.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        let b = checks.load(Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(t.join().unwrap(), None, "stop ends the wait");
+        assert!(b - a < 10_000, "{} checks in 100 ms: still spinning", b - a);
+    }
+
+    /// The hot wait sees a request that comes while the pool spins, one that comes after the spin, and a skip.
+    #[test]
+    fn a_hot_wait_sees_its_request() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let stop = AtomicBool::new(false);
+        pool.install(|| {
+            assert_eq!(wait_req_hot(5, || 5, || 0, &stop), Some(5));
+            assert_eq!(wait_req_hot(5, || 4, || 5, &stop), Some(4), "the layer was skipped");
+            for ms in [1, 10] {
+                let req = AtomicU32::new(4);
+                std::thread::scope(|s| {
+                    s.spawn(|| { std::thread::sleep(Duration::from_millis(ms)); req.store(5, Ordering::Relaxed); });
+                    assert_eq!(wait_req_hot(5, || req.load(Ordering::Relaxed), || 0, &stop), Some(5), "request after {ms} ms");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_wait_ends_on_its_seq_or_a_newer_one() {
+        let stop = AtomicBool::new(false);
+        assert_eq!(wait_req(5, || 5, || 0, &stop), Some(5));
+        assert_eq!(wait_req(5, || 6, || 0, &stop), Some(6), "the GPU moved on");
+        assert_eq!(wait_req(5, || 4, || 5, &stop), Some(4), "the layer was skipped");
+        let req = AtomicU32::new(4);
+        std::thread::scope(|s| {
+            s.spawn(|| { std::thread::sleep(Duration::from_millis(10)); req.store(5, Ordering::Relaxed); });
+            assert_eq!(wait_req(5, || req.load(Ordering::Relaxed), || 0, &stop), Some(5), "a request after the spin is still seen");
+        });
+    }
+
+    /// Mailbox words for a request's (expert, weight, slot) picks.
+    fn words(picks: &[(u32, f32, i32)]) -> Vec<u32> {
+        let kt = picks.len();
+        let mut v = vec![0u32; 3 * kt];
+        for (j, &(e, w, s)) in picks.iter().enumerate() { (v[j], v[kt + j], v[2 * kt + j]) = (e, w.to_bits(), s as u32); }
+        v
+    }
+
+    #[test]
+    fn tail_keep_drops_low_ranked_cpu_picks_only() {
+        // One token of 4 picks, out of weight order: ranks 2, 0, 3, 1; expert 11 is in VRAM.
+        let v = words(&[(10, 0.2, -1), (11, 0.4, 3), (12, 0.1, -1), (13, 0.3, -1)]);
+        assert_eq!(tail_keep(&v, 4, 4, 0), [true; 4]);
+        assert_eq!(tail_keep(&v, 4, 4, 2), [false, true, false, true]);
+        assert_eq!(tail_keep(&v, 4, 4, 1), [false, true, false, false]);
+        assert_eq!(tail_keep(&v, 4, 4, 4), [true; 4]);
+    }
+
+    #[test]
+    fn tail_keep_runs_an_expert_any_token_of_a_window_ranks_high() {
+        // Expert 7 is rank 2 in token 0 and rank 0 in token 1; expert 8 is rank 2 in token 1 only.
+        let v = words(&[(5, 0.5, 0), (6, 0.3, -1), (7, 0.2, -1), (7, 0.6, -1), (9, 0.3, 2), (8, 0.1, -1)]);
+        assert_eq!(tail_keep(&v, 6, 3, 2), [true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn tail_keep_breaks_weight_ties_by_position() {
+        let v = words(&[(1, 0.25, -1), (2, 0.25, -1), (3, 0.25, -1), (4, 0.25, -1)]);
+        assert_eq!(tail_keep(&v, 4, 4, 2), [true, true, false, false]);
+    }
+
+    #[test]
+    fn a_token_whose_cpu_picks_were_all_dropped_is_still_answered() {
+        // Token 0: its one CPU pick is dropped; token 1: GPU picks only; token 2: its CPU pick runs.
+        let v = words(&[(1, 0.9, 0), (2, 0.1, -1), (3, 0.6, 1), (4, 0.4, 2), (5, 0.7, -1), (6, 0.3, 4)]);
+        let keep = tail_keep(&v, 6, 2, 1);
+        assert_eq!(cpu_picks(&v, 6, 2, 0, &keep), (vec![], true));
+        assert_eq!(cpu_picks(&v, 6, 2, 1, &keep), (vec![], false));
+        assert_eq!(cpu_picks(&v, 6, 2, 2, &keep), (vec![(5, 0.7)], true));
+    }
+}

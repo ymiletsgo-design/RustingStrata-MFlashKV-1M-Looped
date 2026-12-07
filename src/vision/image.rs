@@ -1,0 +1,359 @@
+//! Image decoding, smart resize and normalization matching llama.cpp's mtmd preprocessing.
+
+use anyhow::{Context, bail};
+use base64::Engine as _;
+use image::{DynamicImage, RgbImage};
+use std::path::Path;
+use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+
+/// A decoded RGB image with rows top-to-bottom and interleaved channels (`R G B R G B ...`).
+pub type Rgb = RgbImage;
+
+/// A projector input: RGB pixels scaled to `[0,1]` and normalized with the projector's mean/std.
+pub struct PreprocessedImage {
+    pub width: usize,
+    pub height: usize,
+    /// `width * height * 3`, interleaved RGB.
+    pub rgb: Vec<f32>,
+}
+
+impl PreprocessedImage {
+    pub fn from_u8(width: usize, height: usize, bytes: &[u8], mean: [f32; 3], std: [f32; 3]) -> anyhow::Result<Self> {
+        anyhow::ensure!(bytes.len() == width * height * 3, "image buffer has {} bytes for {width}x{height}", bytes.len());
+        let mut rgb = vec![0.0; bytes.len()];
+        for (o, &v) in rgb.iter_mut().zip(bytes) {
+            // The channel is implied by the position in each RGB triple.
+            *o = v as f32 / 255.0;
+        }
+        for (i, o) in rgb.iter_mut().enumerate() {
+            let c = i % 3;
+            *o = (*o - mean[c]) / std[c];
+        }
+        Ok(PreprocessedImage { width, height, rgb })
+    }
+}
+
+/// Decode a PNG/JPEG/WebP byte stream to RGB.
+pub fn decode_bytes(bytes: &[u8]) -> anyhow::Result<Rgb> {
+    let img = image::load_from_memory(bytes).context("decode image")?;
+    Ok(to_rgb(img))
+}
+
+/// Decode an image file to RGB. EXIF orientation is not applied, matching stb_image in llama.cpp.
+pub fn decode_path(path: &Path) -> anyhow::Result<Rgb> {
+    let img = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?.decode()
+        .with_context(|| format!("decode image {}", path.display()))?;
+    Ok(to_rgb(img))
+}
+
+fn to_rgb(img: DynamicImage) -> Rgb {
+    // `to_rgb8` expands grayscale and drops alpha; the buffer stays row-major, top-to-bottom.
+    img.to_rgb8()
+}
+
+/// Load an image from a file path, a `data:` URL, or an `http(s)` URL.
+pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        return decode_bytes(&decode_data_url(rest)?);
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return decode_bytes(&fetch_url(src)?);
+    }
+    decode_path(Path::new(src))
+}
+
+fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
+    let (meta, payload) = rest.split_once(',').context("data URL without a comma")?;
+    anyhow::ensure!(meta.contains(";base64"), "only base64 data URLs are supported");
+    base64::engine::general_purpose::STANDARD.decode(payload).context("decode data URL base64")
+}
+
+fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
+    check_public_url(url)?;
+    // Without a proxy, the agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
+    let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
+    // A 3xx comes back only through a proxy (see `agent_with`): say so, rather than fail to decode its body.
+    anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); redirects are not followed through a proxy, give the address it redirects to", r.status());
+    let body = r.body_mut().read_to_vec().context("read image body")?;
+    Ok(body)
+}
+
+/// A new agent per image download, as before: downloads are rare next to inference, and the proxy variables are read
+/// each time (a cached agent would keep the first ones for the whole process).
+fn agent() -> ureq::Agent { agent_with(ureq::Proxy::try_from_env()) }
+
+fn agent_with(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(30)))
+        // A proxy resolves the hosts it connects to, so the connect-time check cannot see a redirect target through it.
+        .max_redirects(if proxy.is_some() { 0 } else { 10 })
+        .proxy(proxy)
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::new(), PublicResolver::default())
+}
+
+/// ureq's resolver, refusing a host with any address `check_public_url` would refuse; it runs for every connection.
+#[derive(Debug, Default)]
+struct PublicResolver(DefaultResolver);
+
+impl Resolver for PublicResolver {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        // The configured proxy is the operator's choice, so its own address is let through.
+        let is_proxy = config.proxy().is_some_and(|p| uri.host() == Some(p.host()));
+        if is_proxy || std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
+        Err(std::io::Error::other(format!("{} resolves to a private or loopback address", uri.host().unwrap_or_default())).into())
+    }
+}
+
+/// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
+/// `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` disables the check for tests and trusted local setups.
+pub fn check_public_url(url: &str) -> anyhow::Result<()> {
+    if std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") { return Ok(()); }
+    let host = url_host(url).context("image URL has no host")?;
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = (host.as_str(), 0).to_socket_addrs().with_context(|| format!("resolve {host}"))?.collect();
+    anyhow::ensure!(!addrs.is_empty(), "{host} did not resolve");
+    for a in addrs {
+        // `::ffff:a.b.c.d` connects to the IPv4 host, so it is judged as that host.
+        if !is_public_ip(a.ip().to_canonical()) { bail!("image URL {url} resolves to a private or loopback address"); }
+    }
+    Ok(())
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let after = url.split_once("://")?.1;
+    let authority = after.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |x| x.1);
+    if let Some(stripped) = authority.strip_prefix('[') { return stripped.split(']').next().map(Into::into); }
+    Some(authority.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(authority, |x| x.0).to_string())
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        // 100.64.0.0/10 is shared address space (carrier-grade NAT, Tailscale); `Ipv4Addr::is_shared` is unstable.
+        // 0.0.0.0/8 is "this network" (a connection to it can reach the local host), 192.0.0.0/24 holds IETF protocol
+        // assignments and 240.0.0.0/4 is reserved.
+        // 198.18.0.0/15 stays allowed: fake-IP DNS proxies (Clash, Surge, sing-box in TUN mode) answer every name with one.
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [0, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..])),
+        std::net::IpAddr::V6(v6) => match v6.octets() {
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) reach the IPv4 host they carry, so they are judged as that host.
+            [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] | [0x20, 0x02, a, b, c, d, ..] => is_public_ip([a, b, c, d].into()),
+            _ => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        },
+    }
+}
+
+/// llama.cpp `calc_size_preserved_ratio`: round to `align`, keep `min_pixels <= w*h <= max_pixels`.
+pub fn smart_resize(width: usize, height: usize, align: usize, min_pixels: usize, max_pixels: usize) -> (usize, usize) {
+    if width == 0 || height == 0 { return (align.max(1), align.max(1)); }
+    let align = align.max(1);
+    let round_by = |x: f64| ((x / align as f64).round() as usize).max(1) * align;
+    let ceil_by = |x: f64| ((x / align as f64).ceil() as usize).max(1) * align;
+    let floor_by = |x: f64| ((x / align as f64).floor() as usize).max(1) * align;
+    let mut h_bar = round_by(height as f64).max(align);
+    let mut w_bar = round_by(width as f64).max(align);
+    if h_bar.saturating_mul(w_bar) > max_pixels {
+        let beta = ((height as f64 * width as f64) / max_pixels as f64).sqrt();
+        h_bar = floor_by(height as f64 / beta).max(align);
+        w_bar = floor_by(width as f64 / beta).max(align);
+    } else if h_bar.saturating_mul(w_bar) < min_pixels {
+        let beta = (min_pixels as f64 / (height as f64 * width as f64)).sqrt();
+        h_bar = ceil_by(height as f64 * beta);
+        w_bar = ceil_by(width as f64 * beta);
+    }
+    (w_bar, h_bar)
+}
+
+/// Bilinear resize with align-corners (`(src-1)/(dst-1)`), matching `mtmd_image.cpp::resize_bilinear`.
+pub fn resize_bilinear(src: &Rgb, width: usize, height: usize) -> Rgb {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    if (sw, sh) == (width, height) { return src.clone(); }
+    let mut dst = RgbImage::new(width as u32, height as u32);
+    if width == 0 || height == 0 { return dst; }
+    let x_ratio = if width > 1 { (sw - 1) as f32 / (width - 1) as f32 } else { 0.0 };
+    let y_ratio = if height > 1 { (sh - 1) as f32 / (height - 1) as f32 } else { 0.0 };
+    let s = src.as_raw();
+    let d = dst.as_mut();
+    for y in 0..height {
+        let py = y as f32 * y_ratio;
+        let y0 = (py as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let yf = py - y0 as f32;
+        for x in 0..width {
+            let px = x as f32 * x_ratio;
+            let x0 = (px as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let xf = px - x0 as f32;
+            for c in 0..3 {
+                let i00 = (y0 * sw + x0) * 3 + c;
+                let i10 = (y0 * sw + x1) * 3 + c;
+                let i01 = (y1 * sw + x0) * 3 + c;
+                let i11 = (y1 * sw + x1) * 3 + c;
+                let top = s[i00] as f32 * (1.0 - xf) + s[i10] as f32 * xf;
+                let bot = s[i01] as f32 * (1.0 - xf) + s[i11] as f32 * xf;
+                let v = top * (1.0 - yf) + bot * yf;
+                d[(y * width + x) * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
+}
+
+/// Bilinear + antialias resize of a `[n_embd][w][h]` (feature-fastest) f32 plane, matching `ggml_interpolate`
+/// with `GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS`.
+pub fn resize_bilinear_antialias_f32(src: &[f32], n_embd: usize, sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; n_embd * dw * dh];
+    if sw == dw && sh == dh { dst.copy_from_slice(src); return dst; }
+    let sf0 = dw as f32 / sw as f32;
+    let sf1 = dh as f32 / sh as f32;
+    let pixel_offset = 0.5f32;
+    let support0 = 1.0f32.max(1.0 / sf0);
+    let invscale0 = 1.0 / support0;
+    let support1 = 1.0f32.max(1.0 / sf1);
+    let invscale1 = 1.0 / support1;
+    let tri = |x: f32| (1.0 - x.abs()).max(0.0);
+    for y in 0..dh {
+        let yf = (y as f32 + pixel_offset) / sf1;
+        let y_min = ((yf - support1 + pixel_offset) as i64).max(0) as usize;
+        let y_max = ((yf + support1 + pixel_offset) as i64).min(sh as i64) as usize;
+        for x in 0..dw {
+            let xf = (x as f32 + pixel_offset) / sf0;
+            let x_min = ((xf - support0 + pixel_offset) as i64).max(0) as usize;
+            let x_max = ((xf + support0 + pixel_offset) as i64).min(sw as i64) as usize;
+            let mut wsum = 0.0f32;
+            let mut pixels: Vec<(usize, f32)> = Vec::new();
+            for sy in y_min..y_max {
+                let wy = tri((sy as f32 - yf + pixel_offset) * invscale1);
+                for sx in x_min..x_max {
+                    let wx = tri((sx as f32 - xf + pixel_offset) * invscale0);
+                    let w = wx * wy;
+                    if w > 0.0 { pixels.push((sx + sw * sy, w)); wsum += w; }
+                }
+            }
+            let dst_off = x + dw * y;
+            if wsum <= 0.0 { continue; }
+            for c in 0..n_embd {
+                let mut val = 0.0f32;
+                for &(idx, w) in &pixels { val += src[c + n_embd * idx] * w; }
+                dst[c + n_embd * dst_off] = val / wsum;
+            }
+        }
+    }
+    dst
+}
+
+/// Bilinear resize (no antialias, no align-corners) of a `[n_embd][w][h]` (feature-fastest) f32 plane,
+/// matching `ggml_interpolate` with `GGML_SCALE_MODE_BILINEAR`.
+pub fn resize_bilinear_f32(src: &[f32], n_embd: usize, sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; n_embd * dw * dh];
+    if sw == dw && sh == dh { dst.copy_from_slice(src); return dst; }
+    let sf0 = dw as f32 / sw as f32;
+    let sf1 = dh as f32 / sh as f32;
+    let pixel_offset = 0.5f32;
+    for y in 0..dh {
+        let yf = (y as f32 + pixel_offset) / sf1 - pixel_offset;
+        let y0_i = yf.floor() as i64;
+        let y1_i = y0_i + 1;
+        let y0 = y0_i.clamp(0, sh as i64 - 1) as usize;
+        let y1 = y1_i.clamp(0, sh as i64 - 1) as usize;
+        let dy = (yf - y0_i as f32).clamp(0.0, 1.0);
+        for x in 0..dw {
+            let xf = (x as f32 + pixel_offset) / sf0 - pixel_offset;
+            let x0_i = xf.floor() as i64;
+            let x1_i = x0_i + 1;
+            let x0 = x0_i.clamp(0, sw as i64 - 1) as usize;
+            let x1 = x1_i.clamp(0, sw as i64 - 1) as usize;
+            let dx = (xf - x0_i as f32).clamp(0.0, 1.0);
+            let i00 = (x0 + sw * y0) * n_embd;
+            let i10 = (x1 + sw * y0) * n_embd;
+            let i01 = (x0 + sw * y1) * n_embd;
+            let i11 = (x1 + sw * y1) * n_embd;
+            let w00 = (1.0 - dx) * (1.0 - dy);
+            let w10 = dx * (1.0 - dy);
+            let w01 = (1.0 - dx) * dy;
+            let w11 = dx * dy;
+            let dst_off = (x + dw * y) * n_embd;
+            for c in 0..n_embd {
+                dst[dst_off + c] = src[i00 + c] * w00 + src[i10 + c] * w10 + src[i01 + c] * w01 + src[i11 + c] * w11;
+            }
+        }
+    }
+    dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_resize_matches_llama() {
+        // 1000x500, align 32, 8..4096 tokens * 1024 pixels.
+        let (w, h) = smart_resize(1000, 500, 32, 8 * 1024, 4096 * 1024);
+        assert_eq!((w, h), (992, 512));
+        let (w, h) = smart_resize(10, 10, 32, 8 * 1024, 4096 * 1024);
+        assert!(w >= 32 && h >= 32);
+        assert!(w * h >= 8 * 1024);
+    }
+
+    #[test]
+    fn bilinear_identity() {
+        let mut img = RgbImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgb([1, 2, 3]));
+        img.put_pixel(1, 0, image::Rgb([4, 5, 6]));
+        img.put_pixel(0, 1, image::Rgb([7, 8, 9]));
+        img.put_pixel(1, 1, image::Rgb([10, 11, 12]));
+        let same = resize_bilinear(&img, 2, 2);
+        assert_eq!(same.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    fn guard_refuses_non_public_hosts() {
+        // IP literals resolve without DNS, so no network is used.
+        let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png",
+            "http://240.0.0.1/a.png", "http://192.0.0.1/a.png", "http://[64:ff9b::a9fe:a9fe]/", "http://[64:ff9b::7f00:1]/a.png", "http://[2002:7f00:1::]/a.png", "http://0.1.2.3/a.png"]
+            .into_iter().filter(|u| check_public_url(u).is_ok()).collect();
+        assert!(allowed.is_empty(), "allowed {allowed:?}");
+        // 198.18.0.1 on purpose: fake-IP DNS proxies answer every name with an address in 198.18.0.0/15.
+        for u in ["http://8.8.8.8/a.png", "http://[64:ff9b::808:808]/a.png", "http://198.18.0.1/a.png"] { check_public_url(u).unwrap(); }
+    }
+
+    #[test]
+    fn agent_checks_the_address_when_it_connects() {
+        // No `check_public_url` here: the agent's own lookup refuses 127.0.0.1, as it does for every connection and redirect hop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let e = agent_with(None).get(format!("http://{}/a.png", listener.local_addr().unwrap())).call().expect_err("the agent fetched from 127.0.0.1");
+        assert!(e.to_string().contains("private or loopback"), "{e}");
+        assert_eq!(listener.accept().expect_err("the agent connected").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_proxy_is_used_and_its_redirect_is_not_followed() {
+        use std::io::{BufRead, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let (addr, target) = (proxy.local_addr().unwrap(), second.local_addr().unwrap());
+        // A fake CONNECT proxy that answers the tunneled request itself, so nothing leaves the machine.
+        let proxied = std::thread::spawn(move || {
+            let (s, _) = proxy.accept().unwrap();
+            let (mut lines, mut w) = (std::io::BufReader::new(&s).lines(), &s);
+            let connect = lines.next().unwrap().unwrap();
+            // Read each whole head: closing with unread bytes sends a reset that could hide the reply.
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x.png\r\nContent-Length: 0\r\n\r\n").unwrap();
+            connect
+        });
+        let r = agent_with(Some(ureq::Proxy::new(&format!("http://{addr}")).unwrap())).get("http://8.8.8.8/a.png").call().unwrap();
+        // The proxy's own loopback address was let through, and it was asked for 8.8.8.8, which it never contacts.
+        assert_eq!(proxied.join().unwrap(), "CONNECT 8.8.8.8:80 HTTP/1.1");
+        assert_eq!(r.status(), 302);
+        assert_eq!(second.accept().expect_err("the redirect was followed").kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
