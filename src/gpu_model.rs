@@ -1215,7 +1215,10 @@ impl<'a> GpuModel<'a> {
                                     state_bytes += sc.len() + ss.len() + sy.len() + sb.len() + sg.len();
                                     Some((sc, ss, sy, sb, sg))
                                 } else { None };
-                                delta_map.insert(il, crate::loop_adapter::ExtraDeltaState { conv, s, snap, saved: None });
+                                let saved_conv = gpu.alloc(conv.len())?;
+                                let saved_s = gpu.alloc(s.len())?;
+                                state_bytes += saved_conv.len() + saved_s.len();
+                                delta_map.insert(il, crate::loop_adapter::ExtraDeltaState { conv, s, snap, saved: Some((saved_conv, saved_s)) });
                             }
                             LayerKind::Attn => {
                                 let kc = kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv_alloc_toks * kv) * 2)?;
@@ -1309,10 +1312,10 @@ impl<'a> GpuModel<'a> {
             };
             Some(crate::mflashkv::MFlashKvManager::new(&attn_layers, max_mf_il, ctx, k_blk_bytes, v_blk_bytes, q.sst, TMAX, stage)?)
         } else { None };
-        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
-        // at its first `save_state`).
+        // Pre-allocate each slot's `save_state` buffers before `ExpertCache` so long-context `stash` / `save_state`
+        // never triggers a surprise mid-prompt VRAM allocation or WDDM spill.
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
-        if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
+        for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, ns > 1)?; }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
         // A model with DeltaNet layers or experts takes the layers of the prefill (`prefill_chunk` in rows mode), also

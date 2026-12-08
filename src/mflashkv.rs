@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const PAGE_BYTES: usize = 4096;
 pub const QSA_BLK_TOKS: usize = 4;
-/// Maximum missed QSA blocks staged in one decode/verify wave (16 MiB / 4 KiB = 4096 pages).
-pub const MAX_STAGE_PAGES: usize = 4096;
+/// Maximum missed QSA blocks staged in one decode/verify wave (32 MiB / 4 KiB = 8192 pages).
+pub const MAX_STAGE_PAGES: usize = 8192;
 
 static CLI_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -361,10 +361,34 @@ impl LayerPlanner {
 
     /// Truncate logical state past `keep_pos` (used by rollback/restore_state; keeps prefix `< keep_pos` intact!).
     pub fn truncate_after(&mut self, keep_pos: usize) {
-        let keep_blk = keep_pos / QSA_BLK_TOKS;
-        // Keep blocks 0..=keep_blk (note keep_blk may hold 0..(keep_pos%4) valid prefix tokens).
-        self.pending_flush.retain(|&(b, _)| (b as usize) <= keep_blk);
-        // Any slots for blocks strictly greater than keep_blk remain harmless in LRU and can be reused.
+        let first_stale = keep_pos.div_ceil(QSA_BLK_TOKS);
+        self.pending_flush.retain(|&(b, s)| {
+            let keep = (b as usize) < first_stale;
+            if !keep {
+                self.dirty_slot[s as usize] = false;
+            }
+            keep
+        });
+        for s in 0..self.pool_blocks {
+            let b = self.slot_to_logical[s];
+            if b >= 0 && (b as usize) >= first_stale {
+                self.logical_to_slot[b as usize] = -1;
+                self.slot_to_logical[s] = -1;
+                self.dirty_slot[s] = false;
+            }
+        }
+        if first_stale < self.n_logical {
+            let first_byte = first_stale >> 3;
+            let rem_bits = first_stale & 7;
+            if rem_bits == 0 {
+                self.on_ssd[first_byte..].fill(0);
+            } else {
+                self.on_ssd[first_byte] &= (1u8 << rem_bits) - 1;
+                if first_byte + 1 < self.on_ssd.len() {
+                    self.on_ssd[first_byte + 1..].fill(0);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -672,7 +696,16 @@ pub unsafe extern "C" fn decode_plan_callback(user: *mut std::ffi::c_void) {
     }
 
     // 4. Execute overlapped NVMe read for all missed blocks via MFlashKV!
-    let n_miss = miss_blocks.len().min(MAX_STAGE_PAGES / pages_per_blk as usize);
+    let max_miss_blks = MAX_STAGE_PAGES / pages_per_blk as usize;
+    if miss_blocks.len() > max_miss_blks {
+        eprintln!(
+            "MFlashKV WARNING: decode miss_blocks {} exceeded stage cap {} on layer {}; clamping",
+            miss_blocks.len(),
+            max_miss_blks,
+            lp.model_layer
+        );
+    }
+    let n_miss = miss_blocks.len().min(max_miss_blks);
     if n_miss > 0 {
         let mut page_ids = Vec::with_capacity(n_miss * pages_per_blk as usize);
         for (i, &(b, slot)) in miss_blocks[..n_miss].iter().enumerate() {
