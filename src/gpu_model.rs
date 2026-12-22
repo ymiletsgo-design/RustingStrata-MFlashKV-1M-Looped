@@ -4498,19 +4498,19 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
+        let mut dirty = Vec::new();
         for (il, kc_addr, vc_addr) in targets {
             let Some(lp_arc) = mf.layer_for(il) else { continue; };
-            let dirty = {
+            {
                 let mut lp = lp_arc.lock().unwrap();
                 if !lp.has_dirty() { continue; }
-                let all = lp.take_dirty_for_flush();
-                if !flush_partial && all.len() < 4 {
+                lp.take_dirty_for_flush_into(&mut dirty);
+                if !flush_partial && dirty.len() < 4 {
                     // Re-queue if just 1-3 blocks and not forced, so we coalesce nicely every ~32 tokens.
-                    for (b, s) in all { lp.mark_written(b as usize, s); }
+                    for &(b, s) in &dirty { lp.mark_written(b as usize, s); }
                     continue;
                 }
-                all
-            };
+            }
             for chunk in dirty.chunks(max_blks) {
                 let slots_h = unsafe { std::slice::from_raw_parts_mut(mf.stage.miss_slots_h, chunk.len()) };
                 let mut page_ids = Vec::with_capacity(chunk.len() * mf.pages_per_blk as usize);
