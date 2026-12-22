@@ -1,3 +1,4 @@
+mod private_accepted;
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 use rusting_strata::memory;
@@ -2054,7 +2055,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
             let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
-            let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
+            let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, None, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
             say!("\nprompt {} tok {:.2} tok/s | gen {} tok {:.2} tok/s", n_prompt, n_prompt as f64 / pp, out.len(), out.len() as f64 / tg);
@@ -2169,7 +2170,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
-                    let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
+                    let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, None, &mut |_| Ok(false))?.0.len();
                     d.push(k as f64 / t.elapsed().as_secs_f64());
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -2485,7 +2486,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
                 let cap = room(&engine, ids.len(), n);
-                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
+                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, None, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
@@ -3910,7 +3911,7 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
 /// while still inside a `<think>` block so the model proceeds directly to the answer.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
-          think_cap: Option<(bool, usize)>,
+          think_cap: Option<(bool, usize)>, mut accept: Option<&mut private_accepted::Capture>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
@@ -3955,6 +3956,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
             out.push(t);
+            if let Some(c) = accept.as_deref_mut() { c.committed(t); }
             term::decoded(1);
             let s = tok.decode(&out[start..])?;
             if !s.ends_with('\u{fffd}') {
@@ -3989,6 +3991,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 }
                 for ct in close_ids {
                     out.push(ct);
+                    if let Some(c) = accept.as_deref_mut() { c.forced(); }
                     let s = tok.decode(&out[start..])?;
                     if !s.ends_with('\u{fffd}') {
                         if emit(&s)? { stopped = true; break 'outer; }
@@ -4941,7 +4944,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
-    let serve::Request { method, path, host, auth, json, body, .. } = match q {
+    let serve::Request { method, path, host, auth, json, body, accept_nonce, proxied, origin, .. } = match q {
         Ok(q) => q,
         Err(err) => {
             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -5244,6 +5247,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
+            let mut accept = if req.stream && !anth && !proxied && origin.is_empty() && !head_sent {
+                private_accepted::Capture::new(&w, i, n, accept_nonce.as_deref())
+            } else { None };
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -5308,7 +5314,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 let mut last_stream_activity = Instant::now();
                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
-                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+                if let Some(c) = &mut accept { c.start_decode(t1); }
+                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, accept.as_mut(), &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
                     k += 1;
@@ -5439,7 +5446,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let mut last = chunk(json!({}), Some(finish));
                 last["usage"] = usage;
                 last["timings"] = timings;
-                Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
+                write!(w, "data: {last}\n\ndata: [DONE]\n\n")?;
+                if let Some(c) = accept {
+                    w.flush()?;
+                    // Let the client verify HTTP EOF before its synchronous private receipt exchange.
+                    w.shutdown(std::net::Shutdown::Write)?;
+                    // Failure is private/no evidence; the public completion already succeeded.
+                    let _ = c.deliver(&out);
+                }
+                Ok(())
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
                     let (r, a) = split_think(think_open, &hold.text);
