@@ -19,6 +19,10 @@ pkg-fmt = "bin"
 name = "rustingstrata"
 path = "src/main.rs"
 
+[features]
+# Diagnostic benchmark only; no hooks in normal builds.
+decode-phase-receipt = []
+
 [dependencies]
 anyhow = "1"
 memmap2 = "0.9"

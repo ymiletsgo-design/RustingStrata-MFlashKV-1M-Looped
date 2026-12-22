@@ -2163,14 +2163,22 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             for n in pp {
                 let ids = prose(&tok, n)?;
                 let (mut p, mut d) = (Vec::new(), Vec::new());
-                for _ in 0..reps {
+                for _rep in 0..reps {
                     r.reset()?;
                     let t = Instant::now();
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
+                    #[cfg(feature = "decode-phase-receipt")]
+                    let phases = rusting_strata::cuda::decode_phases::Scope::begin(
+                        r.backend_name() == "cuda" && matches!(&r, Runner::Gpu(g) if g.parts().count() == 1));
                     let t = Instant::now();
                     let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
-                    d.push(k as f64 / t.elapsed().as_secs_f64());
+                    let elapsed = t.elapsed();
+                    d.push(k as f64 / elapsed.as_secs_f64());
+                    #[cfg(feature = "decode-phase-receipt")]
+                    if let Some(receipt) = phases.and_then(|scope| scope.finish(ids.len(), _rep, k, elapsed)) {
+                        eprintln!("decode_phase_receipt {receipt}");
+                    }
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
                 println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
