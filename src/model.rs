@@ -621,10 +621,17 @@ impl<'a> Model<'a> {
 
     pub fn embed(&self, token: u32) -> Vec<f32> {
         let mut x = vec![0f32; self.cfg.n_embd];
-        let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
-        self.w.get("token_embd.weight").unwrap().row(idx, &mut x);
-        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(&mut x); }
+        self.write_embed_row(&self.w.get("token_embd.weight").unwrap(), token, &mut x);
         x
+    }
+
+    /// The same row as `embed`, including token clamping, tensor scale and inverse rotation.
+    /// The destination is zero-initialized by both callers. Never pass a widened HC stream here.
+    pub(crate) fn write_embed_row(&self, table: &Tensor<'_>, token: u32, x: &mut [f32]) {
+        assert_eq!(x.len(), self.cfg.n_embd, "embedding destination must be one model row");
+        let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
+        table.row(idx, x);
+        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(x); }
     }
 
     /// Run one token; returns logits over the vocabulary.

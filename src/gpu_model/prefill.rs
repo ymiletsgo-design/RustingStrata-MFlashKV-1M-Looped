@@ -2,6 +2,8 @@
 //! run as grouped GEMMs over the chunk's (token, expert) pairs sorted by expert; experts not resident in the cache are
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
+mod packed_text;
+
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use crate::cpu_worker::TMAX;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
@@ -81,6 +83,7 @@ struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usi
 
 pub(super) struct Scratch {
     pub chunk: usize,
+    pack_text: bool, // opted in per instance; affects only host text embedding staging
     lay: Lay,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
@@ -150,7 +153,7 @@ impl Scratch {
         }
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            chunk, pack_text: false, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
             slab: gpu.zeros::<f32>(total)?,
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
@@ -173,7 +176,22 @@ impl Scratch {
     }
 }
 
+/// Only immutable token-table reads happen here. Fallback never re-enters prefill or PLE.
+fn try_pack_model_text(m: &Model<'_>, toks: &[u32], max_rows: usize, copies: usize) -> Result<Option<Vec<f32>>, packed_text::PackError> {
+    let Ok(table) = m.w.get("token_embd.weight") else { return Ok(None) };
+    if table.rows < m.cfg.n_vocab.max(1) { return Ok(None); }
+    packed_text::try_pack(toks, max_rows, m.cfg.n_embd, table.cols, copies, |tk, row| {
+        m.write_embed_row(&table, tk, row);
+    })
+}
+
 impl GpuModel<'_> {
+    /// Opt in/out of host-side chunk packing; default off. No effect without chunked prefill.
+    /// Supplied embeddings and decode are never packed.
+    pub fn set_prefill_packed_text(&mut self, on: bool) {
+        if let Some(pf) = self.pf.as_mut() { pf.pack_text = on; }
+    }
+
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -469,6 +487,12 @@ impl GpuModel<'_> {
     /// slot, and the attention splits. Row r runs at the position in `Batch::step` on its own slot's state, the KV
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
+        // An allocation failure must not replay legacy allocation or advance PLE, DFlash, or cache state.
+        let packed = match (input, self.pf.as_ref()) {
+            (None, Some(pf)) if pf.pack_text =>
+                try_pack_model_text(self.m, toks, pf.chunk, self.m.cfg.hc_n.max(1))?,
+            _ => None,
+        };
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
@@ -483,7 +507,8 @@ impl GpuModel<'_> {
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
                 let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
+                let emb = packed.unwrap_or_else(|| toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect());
+                owned = (emb, pe);
                 (&owned.0, &owned.1)
             }
         };
@@ -1578,6 +1603,58 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata_prefill_slots_{}_{}.gguf", tag, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    #[test]
+    fn hostpack_matches_real_model_embed_and_rejects_noncanonical_width() {
+        let path = write_tiny_qwen3_gguf("hostpack_f32");
+        crate::testutil::make_qwen3(&path.0, 3); // seeded, nonzero rows
+        let gg = Gguf::open(&path.0).unwrap();
+        let mut m = Model::load(&gg).unwrap();
+        let ids = [2, 1, 2, u32::MAX, 0];
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let table = m.w.get("token_embd.weight").unwrap();
+        for copies in [1, 2, 4] {
+            let got = super::try_pack_model_text(&m, &ids, ids.len(), copies).unwrap().unwrap();
+            let want: Vec<_> = ids.iter().flat_map(|&tk| m.embed(tk).repeat(copies)).collect();
+            let bits_got = bits(got);
+            assert_eq!(bits_got, bits(want));
+            // Independent oracle from the fixture's little-endian F32 file bytes. Never calls
+            // Model::embed, Tensor::row, write_embed_row, or the packing implementation.
+            let mut golden = Vec::new();
+            for tk in ids {
+                let idx = (tk as usize).min(7);
+                let bytes = &table.data[(idx*64*4)..((idx+1)*64*4)];
+                for _ in 0..copies {
+                    golden.extend(bytes.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())));
+                }
+            }
+            assert_eq!(bits_got, golden);
+        }
+        assert!(super::try_pack_model_text(&m, &ids, ids.len()-1, 1).unwrap().is_none());
+        let before = m.cfg.n_embd;
+        m.cfg.n_embd = before+1; // source tensors aren't implicitly cropped or padded
+        assert!(super::try_pack_model_text(&m, &ids, ids.len(), 1).unwrap().is_none());
+        m.cfg.n_embd = before;
+        let mut wrong = vec![0.0; before-1];
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.write_embed_row(&table, 0, &mut wrong)
+        })).is_err());
+    }
+
+    #[test]
+    fn hostpack_switch_is_off_by_default_and_local_to_the_model() {
+        let path = write_tiny_qwen3_gguf("hostpack_switch");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut a = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        let b = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        assert!(!a.pf.as_ref().unwrap().pack_text);
+        a.set_prefill_packed_text(true);
+        assert!(a.pf.as_ref().unwrap().pack_text);
+        assert!(!b.pf.as_ref().unwrap().pack_text);
+        a.set_prefill_packed_text(false);
+        assert!(!a.pf.as_ref().unwrap().pack_text);
     }
 
     #[test]
