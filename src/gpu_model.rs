@@ -38,6 +38,7 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
 
 
 mod host_share;
+mod layer_upload;
 mod prefill;
 
 use host_share::{HOST_BLOCKS, HostShare};
@@ -756,18 +757,8 @@ impl<'a> GpuModel<'a> {
         }
         let c = &m.cfg;
         let up = |name: &str| -> anyhow::Result<GpuTensor> { gpu.upload(&m.w.get(name)?) };
-        let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
-        let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
-            let p = c.phys_layer.get(il).copied().unwrap_or(il);
-            if p != il && !m.w.g.tensors.contains_key(&format!("blk.{il}.{s}")) {
-                if let Some(cached) = lt_cache.borrow().get(&(p, s.to_string())) {
-                    return Ok(cached.clone());
-                }
-            }
-            let gt = gpu.upload(&m.w.layer(il, s)?)?;
-            lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
-            Ok(gt)
-        };
+        let lt_cache = Default::default();
+        let lt = |il: usize, s: &str| layer_upload::cached(&lt_cache, &m.w, il, s, |t| gpu.upload(t));
         let mhc_rows = chunk.min(ctx).max(TMAX);
         let mhc_cache = std::cell::RefCell::new(HashMap::<(usize, String), MhcRouter>::new());
         let mhc_load = |il: usize, prefix: &str| -> anyhow::Result<MhcRouter> {

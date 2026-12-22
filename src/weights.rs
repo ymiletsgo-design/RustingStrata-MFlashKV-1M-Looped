@@ -296,14 +296,22 @@ impl<'a> Weights<'a> {
         })
     }
 
-    pub fn layer(&self, il: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {
+    /// Block supplying a layer role. Only virtual layers can override their physical block. Use
+    /// `get`, not a primary-GGUF name check: aliases, auxiliary files and built weights count too.
+    /// On a physical fallback the tensor is left unresolved, so a per-device cache hit reads no weight.
+    pub(crate) fn layer_source(&self, il: usize, suffix: &str) -> (usize, Option<Tensor<'a>>) {
         let p = self.phys_layer.get(il).copied().unwrap_or(il);
         if p != il
             && let Ok(t) = self.get(&format!("blk.{il}.{suffix}"))
         {
-            return Ok(t);
+            return (il, Some(t));
         }
-        self.get(&format!("blk.{p}.{suffix}"))
+        (p, None)
+    }
+
+    pub fn layer(&self, il: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {
+        let (source, direct) = self.layer_source(il, suffix);
+        direct.map_or_else(|| self.get(&format!("blk.{source}.{suffix}")), Ok)
     }
 
     /// Every PTQ1_0 tensor but the token embedding (a row lookup, never a matvec) as a PTQ1_0R heap copy for the CPU
