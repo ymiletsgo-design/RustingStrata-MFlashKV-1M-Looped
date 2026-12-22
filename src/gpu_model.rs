@@ -40,6 +40,17 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
 mod host_share;
 mod prefill;
 
+// Process immutable: a captured graph is replayed with the schedule it recorded. A/B in fresh processes.
+static CUDA_MOE_DOWN_OVERLAP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+    std::env::var_os("STRATA_CUDA_MOE_DOWN_OVERLAP").as_deref() == Some(std::ffi::OsStr::new("1")));
+
+// Check both real down matrices before changing any launch order. CUDA gemv_cols() also
+// requires one full quant block and 32 inputs; the launchers narrow their dimensions to i32.
+fn cuda_moe_down_width(ty: GgmlType, cols: usize) -> bool {
+    cols > 0 && i32::try_from(cols).is_ok() && ty.gpu("cuda")
+        && cols.is_multiple_of(ty.block_elems().max(32))
+}
+
 use host_share::{HOST_BLOCKS, HostShare};
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
@@ -4256,6 +4267,20 @@ impl<'a> GpuModel<'a> {
                     if !resume { self.prefetch_next(il, &**g, cache, k)?; }
                     // The shared expert's GEMVs and swiglu share batches with the routed ones.
                     let sh_gemm = vg && ne % 64 == 0 && shared.as_ref().is_some_and(|s| s.gate.cols % 64 == 0 && s.down.cols % 64 == 0);
+                    // Only one CUDA GEMV launch per branch. No fused Vulkan combine, mapped host-share
+                    // writer or multi-row staging here; the ordinary CPU-miss mailbox remains unchanged.
+                    let overlap_shared = if *CUDA_MOE_DOWN_OVERLAP && nt == 1 && il < c.n_layer && pass == 0 && !resume && !sh_gemm
+                        && self.host_exp.is_none() && rot.is_none() && self.m.loras.is_empty()
+                        && l.hc.is_none() && l.mhc.is_none() && g.name() == "cuda"
+                        && (1..=32).contains(&k) && (k..=512).contains(&c.n_expert)
+                        && ne > 0 && ne.is_multiple_of(32) && ne <= i32::MAX as usize / k
+                        && md.rows == ne && md.cols == c.n_ff_exp && cuda_moe_down_width(md.ty, md.cols)
+                        && md.cols <= i32::MAX as usize / k && i32::try_from(w.layout.y).is_ok()
+                        && base != 0 && base.checked_add(md.off as u64).is_some() && i64::try_from(stride).is_ok()
+                        && md.off.checked_add(md.bytes).is_some_and(|end| end <= stride) {
+                        shared.as_ref().filter(|s| s.down.ptr != 0 && s.down.rows == ne && s.down.cols == c.n_ff_shexp
+                            && cuda_moe_down_width(s.down.ty, s.down.cols))
+                    } else { None };
                     if !resume {
                     if sh_gemm {
                         let s = shared.as_ref().unwrap();
@@ -4307,6 +4332,9 @@ impl<'a> GpuModel<'a> {
                         let s = shared.as_ref().unwrap();
                         g.gemm_dense(&s.down, nt, p("shg"), c.n_ff_shexp, p("shy"), ne, 0)?;
                         dq = swd()?;
+                    } else if overlap_shared.is_some() {
+                        // Finish routed activation first; postpone the independent shared down to the next batch.
+                        dq = swd()?;
                     } else {
                         g.batch(&mut || {
                             dq = swd()?;
@@ -4318,11 +4346,22 @@ impl<'a> GpuModel<'a> {
                     let (sh, sg) = match shared { Some(s) => (p("shy"), if s.gate_inp.is_some() { p("sg") } else { 0 }), None => (0, 0) };
                     // Hyper-connections: the FFN output collects in "mo" (zero) and goes to the streams from there.
                     let fx = if l.hc.is_some() { p("mo") } else { x };
-                    if let Some((hid, _, hl)) = hs {
-                        g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
+                    if let Some(s) = overlap_shared {
+                        // CUDA's default moe_down_combine is precisely routed GEMV, then moe_combine.
+                        // Main writes ye; side writes shy. batch joins both before either value is consumed.
+                        g.batch(&mut || {
+                            g.moe_gemv(md.ty, md.rows, md.cols, base + md.off as u64, stride, slots, kt,
+                                       p("ge"), md.cols, 1, p("ye"), None, dq)?;
+                            g.gemvq(&s.down, p("shg"), c.n_ff_shexp, sq, p("shy"), ne, nt)
+                        })?;
+                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
+                    } else {
+                        if let Some((hid, _, hl)) = hs {
+                            g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
+                        }
+                        g.moe_down_combine(md.ty, md.rows, md.cols, base + md.off as u64, stride, slots, k, p("ge"), p("ye"), dq,
+                                            fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
                     }
-                    g.moe_down_combine(md.ty, md.rows, md.cols, base + md.off as u64, stride, slots, k, p("ge"), p("ye"), dq,
-                                        fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
                     if !self.m.loras.is_empty() {
                         let use_ge = md.ty.float_x();
                         self.apply_lora_gpu_down(il, nt, k, c.n_ff_exp, c.n_embd, l.hc.is_some(), use_ge)?;
