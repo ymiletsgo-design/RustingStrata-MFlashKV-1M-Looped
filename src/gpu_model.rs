@@ -635,30 +635,33 @@ fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
     ends
 }
 
+mod attention_weights;
+
 fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) {
     if let Ok(t) = t { *total += t.data.len(); }
 }
 
-/// The weights `load_part` uploads for `range`, and the output head in the last part: every non-expert tensor of
-/// those layers' blocks, read off the file so that the list cannot drift from the load. A split part used to count
-/// the whole model's weights, so a card with room for two slots saw no room for a second one: two requests then ran
-/// one after the other instead of together. Routed experts (`_exps.`) live in the expert cache, not the weights; a
-/// looped model's virtual layers share their block's weights, which `lt` uploads once per part; and the draft head
-/// (`blk.{n_layer}`) is left out: `--parallel` turns MTP off (`resolve_flags`).
+/// Part-local weight estimate for the `--parallel` slot planner, not total device memory. The six ordinary
+/// attention roles follow the same resolved sources and F16 conversion as actual uploads. If one cannot be
+/// resolved, keep the old primary-file estimate. Other roles still use that estimate. Routed expert slots and
+/// MTP are excluded: the expert cache has its own budget and parallel mode disables MTP.
 fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool) -> usize {
     let c = &m.cfg;
+    let core = attention_weights::logical_bytes(&m.w, c, range.clone());
     let mut layers: Vec<usize> = range.map(|il| c.phys_layer.get(il).copied().unwrap_or(il)).collect();
     layers.sort_unstable();
     layers.dedup();
     let in_part = |name: &str| {
         !name.contains("_exps.")
             && name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
-                .and_then(|(il, _)| il.parse::<usize>().ok())
-                .is_some_and(|il| layers.binary_search(&il).is_ok())
+                .and_then(|(il, role)| il.parse::<usize>().ok().map(|il| (il, role)))
+                .is_some_and(|(il, role)| layers.binary_search(&il).is_ok()
+                    && !(core.is_some() && attention_weights::ROLES.contains(&role)))
     };
     // `get` rather than the file's bytes: a repacked or LoRA-baked tensor is uploaded in its new size.
     let mut total: usize = m.w.g.tensors.values().filter(|t| in_part(&t.name))
         .filter_map(|t| m.w.get(&t.name).ok()).map(|t| t.data.len()).sum();
+    total = total.saturating_add(core.unwrap_or(0));
     if last {
         if c.hc_n > 0 {
             for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }
@@ -845,9 +848,10 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             } else {
+                let [q, k, v, qn, kn, o] = attention_weights::ROLES;
                 Mixer::Attn {
-                    q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
-                    qn: lt(il, "attn_q_norm.weight")?, kn: lt(il, "attn_k_norm.weight")?, o: lt(il, "attn_output.weight")?,
+                    q: lt(il, q)?, k: lt(il, k)?, v: lt(il, v)?,
+                    qn: lt(il, qn)?, kn: lt(il, kn)?, o: lt(il, o)?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv_alloc_toks * kv) * 2)).collect::<anyhow::Result<_>>()?,
                     vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv_alloc_toks * kv) * 2)).collect::<anyhow::Result<_>>()?,
