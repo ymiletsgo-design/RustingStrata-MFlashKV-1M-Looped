@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+#[cfg(feature = "decode-phase-receipt")]
+pub mod decode_phases;
 mod host_share;
 mod nvrtc;
 
@@ -1120,6 +1122,7 @@ impl Gpu {
         let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
         if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::Merge);
         Ok(())
     }
 
@@ -1127,11 +1130,13 @@ impl Gpu {
     /// a copy to pageable memory) queries in a tight loop, which slows the CPU expert threads (+2% decode with many
     /// expert misses, 35B on a 7600X; blocking gains 4% but adds its wake-up latency to every token and prefill layer).
     fn wait(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "decode-phase-receipt")] let timing = decode_phases::start_wait();
         self.ctx.bind_to_thread()?;
         self.done.record(&self.stream)?;
         while !self.done.try_is_complete()? {
             for _ in 0..256 { std::hint::spin_loop(); }
         }
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::end_wait(timing);
         Ok(())
     }
 }
@@ -1463,12 +1468,17 @@ impl Backend for Gpu {
 
     /// CUDA graph captured from the stream. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if let Some(g) = self.graphs.lock().unwrap().get(&key) { return Ok(g.0.launch()?); }
+        if let Some(g) = self.graphs.lock().unwrap().get(&key) {
+            g.0.launch()?;
+            #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::GraphReplay);
+            return Ok(());
+        }
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::GraphCapture);
         let r = f();
         let g = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
         r?;
@@ -1558,13 +1568,16 @@ impl Backend for Gpu {
                 result::memcpy_dtod_async(bs, step, 8 * nt, cs)?;
                 let r = sys::cuLaunchHostFunc(cs, Some(crate::host_attn::callback), ctx as *mut _);
                 anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuLaunchHostFunc: {r:?}");
+                #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::HostAttnCallback);
             }
         } else {
             launch!(self, "ha_post", cfg((1, 1), 256, 0), q, step, bq, bs, (nt * nh * hd) as i32, (2 * nt) as i32, mb, seq, ctx as u64);
             launch!(self, "ha_wait", cfg((1, 1), 32, 0), mb, seq);
+            #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::MailboxDeviceWait);
         }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
                 bp, qg, out, hd as i32, 1i32, step, 1i32, 0i32, 0u64, 0u64);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::Merge);
         Ok(true)
     }
 
@@ -2059,7 +2072,9 @@ impl Backend for Gpu {
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::ScoreF32);
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::Select);
         Ok(())
     }
 
@@ -2070,7 +2085,9 @@ impl Backend for Gpu {
 
     fn qsa_select_q8(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score_q8", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::ScoreQ8);
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::Select);
         Ok(())
     }
 
@@ -2096,6 +2113,7 @@ impl Backend for Gpu {
     fn mflashkv_post_and_wait(&self, step: u64, sel: u64, d_step_in: u64, d_sel_in: u64, nt: usize, sst: usize, mb: u64, seq: u64, cb_ctx_ptr: usize) -> anyhow::Result<()> {
         launch!(self, "mflashkv_post_req", cfg((1, 1), 256, 0), step, sel, d_step_in, d_sel_in, nt as i32, sst as i32, mb, seq, cb_ctx_ptr as u64);
         launch!(self, "ha_wait", cfg((1, 1), 32, 0), mb, seq);
+        #[cfg(feature = "decode-phase-receipt")] decode_phases::hit(decode_phases::Event::MailboxDeviceWait);
         Ok(())
     }
 
