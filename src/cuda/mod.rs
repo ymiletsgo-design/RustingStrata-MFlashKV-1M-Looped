@@ -573,9 +573,8 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
     format!("cuda shared memory: opt-in {optin} B per block, {family}: {stat} B static, dynamic max {dynamic}, carveout {carveout}")
 }
 
-/// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
-/// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names).
+/// Required cubin exports. Int8-family availability depends on the device; optional
+/// q8/q8 decode is looked up separately after the fixed registry has been loaded.
 pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
     kernel_names_with(sm80, false)
 }
@@ -2499,29 +2498,7 @@ mod tests {
         assert!(super::int8_gemm_arch((9, 0)));
     }
 
-    /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 469 names today (sm_80), 397 on sm_70.
-    #[test]
-    fn kernel_names() {
-        let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 470);
-        assert_eq!(sm70.len(), 398);
-        assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
-            "sm_70 must not load the int8 prefill GEMM: {:?}",
-            sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
-        assert!(sm80.contains(&"gemmi_q4_k".to_string()));
-        assert!(sm80.contains(&"gemmis_q2_k".to_string()));
-    }
-
-    #[test]
-    fn kernel_names_tu11x_dp4a() {
-        let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 446);
-        assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
-        assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
-            "TU11x dp4a path must not require sm_80 gemmd_* kernels");
-    }
+    include!("kernel_registry_tests.rs");
 
     /// M1-T7/M2-T3, CPU-only: the per-family dynamic shared memory a launch can ask for, from the launcher's tile
     /// shapes. The attention prefill figure comes from `attn_prefill_smem`, the same helper `attn_prefill_m` uses.
