@@ -6806,10 +6806,19 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
             int bin = 255;
             for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
             sthr = thr | (unsigned)bin << sh; skk = kk;
+#if !STRATA_HIP && defined(STRATA_QSA_FULL_BUCKET_EXIT) && STRATA_QSA_FULL_BUCKET_EXIT == 1
+            // We want every key with this prefix. Its zero-filled lower bound plus a budget
+            // of the whole bin selects exactly those keys, including all exact-boundary ties.
+            // Signal a CTA-uniform exit through the existing shared rank (zero is not a rank).
+            if (sh != 0 && kk > 0 && kk == hist[bin]) skk = -kk;
+#endif
         }
         __syncthreads();
         thr = sthr; kk = skk; hi |= 255u << sh;
         __syncthreads();
+#if !STRATA_HIP && defined(STRATA_QSA_FULL_BUCKET_EXIT) && STRATA_QSA_FULL_BUCKET_EXIT == 1
+        if (kk < 0) { kk = -kk; break; }
+#endif
     }
     if (mw) {
         for (int i = tid; i < mw; i += blockDim.x) mask[i] = 0;
