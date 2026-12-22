@@ -524,19 +524,24 @@ impl LayerPlanner {
 
     /// Take all currently dirty `(logical_blk, slot)` pairs to flush to SSD; clears dirty flag on them.
     pub fn take_dirty_for_flush(&mut self) -> Vec<(u32, i32)> {
-        if self.pending_flush.is_empty() {
-            return Vec::new();
-        }
-        let pending = std::mem::take(&mut self.pending_flush);
-        let mut out = Vec::with_capacity(pending.len());
-        for (b, s) in pending {
+        let mut out = Vec::new();
+        self.take_dirty_for_flush_into(&mut out);
+        out
+    }
+
+    /// Reuse both buffers across flushes without changing order or stale-slot filtering.
+    pub(crate) fn take_dirty_for_flush_into(&mut self, out: &mut Vec<(u32, i32)>) {
+        out.clear();
+        out.reserve(self.pending_flush.len());
+        for i in 0..self.pending_flush.len() {
+            let (b, s) = self.pending_flush[i];
             if self.slot_to_logical[s as usize] == b as i32 {
                 self.dirty_slot[s as usize] = false;
                 self.mark_on_ssd(b as usize);
                 out.push((b, s));
             }
         }
-        out
+        self.pending_flush.clear();
     }
 
     pub fn has_dirty(&self) -> bool {
@@ -916,5 +921,100 @@ impl MFlashKvManager {
             writes += lp.ssd_writes;
         }
         (hits, misses, evicts, writes, self.ssd.stats())
+    }
+}
+
+#[cfg(test)]
+mod dirty_batch_buffer_tests {
+    use super::{LayerPlanner, QSA_BLK_TOKS};
+
+    fn planner(n: usize, slots: usize) -> LayerPlanner {
+        LayerPlanner::new(0, 0, n, slots, 4096, 4096, 2, 0)
+    }
+    fn put(p: &mut LayerPlanner, b: usize) -> i32 {
+        let (s, _) = p.map_block(b, true);
+        p.mark_written(b, s);
+        s
+    }
+
+    #[test]
+    fn reuses_both_slots_and_replaces_caller_contents() {
+        let mut p = planner(120, 100);
+        let mut out = vec![(9999, -1)];
+        let order: Vec<_> = (0..96).map(|i| (i * 43) % 97).collect();
+        let wanted: Vec<_> = order.iter().map(|&b| (b as u32, put(&mut p, b))).collect();
+        let pending_ptr = p.pending_flush.as_ptr();
+        let pending_cap = p.pending_flush.capacity();
+        p.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, wanted);
+        assert_eq!(p.pending_flush.as_ptr(), pending_ptr);
+        assert_eq!(p.pending_flush.capacity(), pending_cap);
+        let out_ptr = out.as_ptr();
+        let out_cap = out.capacity();
+        for &(b,s) in &wanted { p.mark_written(b as usize, s); }
+        p.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, wanted);
+        assert_eq!(out.as_ptr(), out_ptr);
+        p.take_dirty_for_flush_into(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), out_cap);
+        assert_eq!(p.pending_flush.as_ptr(), pending_ptr);
+    }
+
+    #[test]
+    fn stale_slot_is_not_emitted_or_marked_on_disk() {
+        let mut p = planner(8, 1);
+        let old_s = put(&mut p, 2);
+        p.begin_step();
+        let live_s = put(&mut p, 6);
+        assert_eq!(old_s, live_s);
+        p.mark_written(6, live_s);
+        let mut out = vec![(2, old_s)];
+        p.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, [(6, live_s)]);
+        assert!(!p.is_on_ssd(2));
+        assert!(p.is_on_ssd(6));
+        assert!(!p.has_dirty());
+    }
+
+    #[test]
+    fn pending_requeue_truncation_and_reset_preserve_order() {
+        let mut p = planner(32, 8);
+        let mut out = Vec::new();
+        let s1 = put(&mut p, 1);
+        let s7 = put(&mut p, 7);
+        let s3 = put(&mut p, 3);
+        p.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, [(1,s1),(7,s7),(3,s3)]);
+        // mflashkv_flush_dirty requeues short runs when flush_partial is false.
+        for &(b,s) in &out { p.mark_written(b as usize, s); }
+        p.truncate_after(4 * QSA_BLK_TOKS);
+        p.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, [(1,s1),(3,s3)]);
+        assert!(!p.is_on_ssd(7));
+        p.mark_written(3,s3);
+        p.reset();
+        p.take_dirty_for_flush_into(&mut out);
+        assert!(out.is_empty());
+        assert!(!p.is_on_ssd(1) && !p.is_on_ssd(3));
+    }
+
+    #[test]
+    fn same_caller_buffer_does_not_leak_between_layers() {
+        let mut a = planner(16, 8);
+        let mut b = planner(16, 8);
+        let mut out = vec![(77, -1)];
+        let a_s = put(&mut a, 11);
+        a.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, [(11, a_s)]);
+        b.take_dirty_for_flush_into(&mut out);
+        assert!(out.is_empty());
+        let b_s = put(&mut b, 5);
+        let from_compat_api = b.take_dirty_for_flush();
+        assert_eq!(from_compat_api, [(5, b_s)]);
+        b.mark_written(5,b_s);
+        b.take_dirty_for_flush_into(&mut out);
+        assert_eq!(out, from_compat_api);
+        assert!(!a.is_on_ssd(5) && !b.is_on_ssd(11));
     }
 }
