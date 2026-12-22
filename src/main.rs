@@ -1392,6 +1392,44 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
     }
 }
 
+#[derive(clap::ValueEnum, Copy, Clone, Debug, Eq, PartialEq)]
+enum HostPackArm { Stock, Packed }
+
+impl HostPackArm {
+    fn observation(self, chunks: usize, rows: usize) -> serde_json::Value {
+        let packed = self == Self::Packed;
+        json!({
+            "schema": "strata.bench.host-pack.v1", "arm": if packed { "packed" } else { "stock" },
+            "process_id": std::process::id(), "text_rows": rows,
+            "stock_chunks": if packed { 0 } else { chunks },
+            "packed_chunks": if packed { chunks } else { 0 }
+        })
+    }
+}
+
+/// A single experimental sample per process; no arm is selected in ordinary benchmarks.
+static HOST_PACK_ARM_USED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn claim_host_pack_bench(
+    used: &std::sync::OnceLock<()>, engine: &Engine, pp: &[usize], reps: usize, tg: usize, out: Option<&Path>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(pp.len() == 1 && reps == 1, "--host-pack-arm needs exactly one --pp and --reps 1 in a fresh process");
+    anyhow::ensure!(tg > 0 && pp[0] > 0 && pp[0].checked_add(tg).is_some(), "--host-pack-arm needs a valid prompt and --tg >= 1");
+    anyhow::ensure!(engine.gpu && engine.backend.as_deref() == Some("cuda") && !engine.cpu_fallback
+        && engine.device.len() == 1 && engine.split.is_none() && engine.parallel <= 1,
+        "--host-pack-arm supports only an explicit unsplit --gpu --backend cuda on one device");
+    anyhow::ensure!(engine.prompt_cache.is_none() && engine.chunk != Some(0), "--host-pack-arm forbids prompt cache and token-at-a-time mode");
+    anyhow::ensure!(out.is_some_and(|p| !p.exists()), "--host-pack-arm needs a fresh --json-out path");
+    used.set(()).map_err(|_| anyhow::anyhow!("a host-pack arm already ran in this process"))
+}
+
+fn save_host_pack_record(path: &Path, line: &str) -> anyhow::Result<()> {
+    // Don't overwrite an earlier arm, even if another run creates the destination after preflight.
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(line.as_bytes())?;
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Print model config and tensor type histogram.
@@ -1577,6 +1615,10 @@ enum Cmd {
     /// `--json-out PATH` also writes the same numbers as one `strata.bench.v1` JSON object plus a newline (`-` is
     /// rejected: stdout keeps the text block).
     Bench {
+        /// Opt in to one fresh-process CUDA host-staging sample; requires one --pp, --reps 1,
+        /// no prompt cache, and a new --json-out file. Not a decode/SSD qualification.
+        #[arg(long, value_enum)]
+        host_pack_arm: Option<HostPackArm>,
         #[arg(long)]
         model: PathBuf,
         #[arg(long, value_delimiter = ',', default_value = "512,4096", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
@@ -2121,7 +2163,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("\nPPL = {:.4} over {n_chunk} chunks of {n} tokens ({count} scored)", (nll / count as f64).exp());
             if let Some(run) = &mut r { run.finish()?; }
         }
-        Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {
+        Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, host_pack_arm, mut engine } => {
+            if host_pack_arm.is_some() {
+                claim_host_pack_bench(&HOST_PACK_ARM_USED, &engine, &pp, reps, tg, json_out.as_deref())?;
+            }
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             if let Some(f) = &prompt_file {
                 let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
@@ -2133,6 +2178,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
                 if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                    anyhow::ensure!(host_pack_arm.is_none(), "--host-pack-arm is unsupported on architecture-specific runners");
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
@@ -2159,6 +2205,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let m = engine.load_inference_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.runner(&m, &model)?;
+            if host_pack_arm.is_some() {
+                anyhow::ensure!(matches!(&r, Runner::Gpu(_)) && r.backend_name() == "cuda",
+                    "--host-pack-arm did not open the general CUDA GPU runner");
+            }
+            let mut arm_observation = None;
             let mut results = Vec::with_capacity(pp.len());
             for n in pp {
                 let ids = prose(&tok, n)?;
@@ -2166,7 +2217,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 for _ in 0..reps {
                     r.reset()?;
                     let t = Instant::now();
-                    let l = r.prefill(&ids)?;
+                    let l = if let Some(arm) = host_pack_arm {
+                        let Runner::Gpu(g) = &mut r else { anyhow::bail!("invalid host-pack runner") };
+                        let (logits, chunks, rows) = g.bench_text_pack_arm(&ids, arm == HostPackArm::Packed)?;
+                        arm_observation = Some((chunks, rows));
+                        logits
+                    } else { r.prefill(&ids)? };
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
                     let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
@@ -2205,9 +2261,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
+                if let Some(arm) = host_pack_arm {
+                    let (chunks, rows) = arm_observation.context("missing completed host-pack observation")?;
+                    record["host_pack_arm"] = arm.observation(chunks, rows);
+                }
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
-                std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
+                if host_pack_arm.is_some() {
+                    save_host_pack_record(&path, &line).with_context(|| format!("creating the host-pack record {}", path.display()))?;
+                } else {
+                    std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
+                }
             }
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
@@ -5941,6 +6005,57 @@ mod bench_tests {
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
+    }
+
+    #[test]
+    fn bench_arm_is_bench_only_and_explicit() {
+        use super::{Cli, Cmd, HostPackArm};
+        use clap::Parser;
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().cmd.unwrap() {
+            Cmd::Bench { host_pack_arm, .. } => host_pack_arm, _ => unreachable!(),
+        };
+        assert_eq!(parse(&["p","bench","--model","x"]), None);
+        for (v, want) in [("stock", HostPackArm::Stock), ("packed", HostPackArm::Packed)] {
+            assert_eq!(parse(&["p","bench","--model","x","--host-pack-arm",v]), Some(want));
+            let proof = want.observation(3,5);
+            assert_eq!(proof["arm"],v); assert_eq!(proof["text_rows"],5);
+            assert_eq!(proof["stock_chunks"],if v=="stock"{3}else{0});
+            assert_eq!(proof["packed_chunks"],if v=="packed"{3}else{0});
+        }
+        // The base command must parse; otherwise a missing required argument also makes is_err() pass.
+        for args in [vec!["p","generate","--model","x","--prompt","a"], vec!["p","serve"]] {
+            assert!(Cli::try_parse_from(args.iter().copied()).is_ok());
+            let err = Cli::try_parse_from(args.into_iter().chain(["--host-pack-arm","packed"])).err().unwrap();
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert!(err.to_string().contains("--host-pack-arm"));
+        }
+        let err = Cli::try_parse_from(["p","bench","--model","x","--host-pack-arm","both"]).err().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn bench_arm_rejects_process_reuse_repetition_cache_cpu_split_and_existing_output() {
+        use super::{Cli, Cmd, claim_host_pack_bench, save_host_pack_record};
+        use clap::Parser;
+        let Some(Cmd::Bench { mut engine, .. }) = Cli::parse_from(["p","bench","--model","x","--gpu","--backend","cuda"]).cmd else { unreachable!() };
+        let dir = std::env::temp_dir().join(format!("strata-hostarm-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.json");
+        let claim = |used: &std::sync::OnceLock<()>, e: &super::Engine, pp:&[usize], reps| claim_host_pack_bench(used,e,pp,reps,1,Some(&path));
+        let used = std::sync::OnceLock::new();
+        assert!(claim(&used,&engine,&[64,128],1).is_err());
+        assert!(claim(&used,&engine,&[64],2).is_err());
+        engine.gpu = false; assert!(claim(&used,&engine,&[64],1).is_err()); engine.gpu = true;
+        engine.prompt_cache = Some("x".into()); assert!(claim(&used,&engine,&[64],1).is_err()); engine.prompt_cache = None;
+        engine.split = Some("1,1".into()); assert!(claim(&used,&engine,&[64],1).is_err()); engine.split = None;
+        engine.backend = Some("vulkan".into()); assert!(claim(&used,&engine,&[64],1).is_err()); engine.backend = Some("cuda".into());
+        claim(&used,&engine,&[64],1).unwrap();
+        assert!(claim(&used,&engine,&[64],1).is_err());
+        save_host_pack_record(&path,"first").unwrap();
+        assert!(claim(&std::sync::OnceLock::new(),&engine,&[64],1).is_err());
+        assert!(save_host_pack_record(&path,"different").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),"first");
+        std::fs::remove_file(path).unwrap(); std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

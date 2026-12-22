@@ -81,9 +81,13 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
              xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
 
+// Populated only by bench_text_pack_arm. Ordinary prefill/serve never starts an observation.
+enum TextArm { Idle, Active { requested: bool, chunks: usize, rows: usize }, Used }
+
 pub(super) struct Scratch {
     pub chunk: usize,
     pack_text: bool, // opted in per instance; affects only host text embedding staging
+    text_arm: TextArm,
     lay: Lay,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
@@ -153,7 +157,7 @@ impl Scratch {
         }
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
-            chunk, pack_text: false, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            chunk, pack_text: false, text_arm: TextArm::Idle, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
             slab: gpu.zeros::<f32>(total)?,
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
@@ -190,6 +194,34 @@ impl GpuModel<'_> {
     /// Supplied embeddings and decode are never packed.
     pub fn set_prefill_packed_text(&mut self, on: bool) {
         if let Some(pf) = self.pf.as_mut() { pf.pack_text = on; }
+    }
+
+    /// Benchmark one uncached general-GPU text prefill. Returns logits and *observed* (chunks, rows).
+    /// The caller owns process isolation; this additionally forbids reusing an armed model after reset.
+    /// No persistent setting: restore the instance's original choice on success and Result errors.
+    pub fn bench_text_pack_arm(&mut self, tokens: &[u32], on: bool) -> anyhow::Result<(Vec<f32>, usize, usize)> {
+        anyhow::ensure!(self.next.is_none() && self.slots() == 1, "text arm needs one GPU part and one slot");
+        anyhow::ensure!(self.pos == 0 && self.prompt_cache_path.is_none(), "text arm needs fresh state and no prompt cache");
+        anyhow::ensure!(self.ext_draft.is_none() && self.dflash.is_none() && self.mtp.is_none() && self.ngram.is_none(),
+            "text arm does not support speculative/draft paths");
+        anyhow::ensure!(!tokens.is_empty() && tokens.len() >= self.short && tokens.len() <= self.ctx,
+            "text arm prompt must use chunked prefill and fit in context");
+        let table = self.m.w.get("token_embd.weight")?;
+        anyhow::ensure!(self.m.cfg.n_embd > 0 && table.cols == self.m.cfg.n_embd && table.rows >= self.m.cfg.n_vocab.max(1),
+            "text arm needs a packable token table in both arms");
+        let pf = self.pf.as_mut().ok_or_else(|| anyhow::anyhow!("text arm needs chunked prefill scratch"))?;
+        anyhow::ensure!(matches!(pf.text_arm, TextArm::Idle), "text arm already used on this model");
+        let (previous, expected) = (pf.pack_text, tokens.len().div_ceil(pf.chunk));
+        pf.text_arm = TextArm::Active { requested: on, chunks: 0, rows: 0 };
+        self.set_prefill_packed_text(on);
+        let run = self.prefill(tokens);
+        self.set_prefill_packed_text(previous);
+        let probe = std::mem::replace(&mut self.pf.as_mut().unwrap().text_arm, TextArm::Used);
+        let logits = run?;
+        let TextArm::Active { chunks, rows, .. } = probe else { anyhow::bail!("missing text arm observation") };
+        anyhow::ensure!(chunks == expected && rows == tokens.len() && self.pos == rows,
+            "text arm rows/chunks/position do not cover the requested prompt");
+        Ok((logits, chunks, rows))
     }
 
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
@@ -493,6 +525,14 @@ impl GpuModel<'_> {
                 try_pack_model_text(self.m, toks, pf.chunk, self.m.cfg.hc_n.max(1))?,
             _ => None,
         };
+        if let Some(pf) = self.pf.as_mut() {
+            if let TextArm::Active { requested, chunks, rows: count } = &mut pf.text_arm {
+                anyhow::ensure!(input.is_none() && rows.is_none() && packed.is_some() == *requested,
+                    "text arm did not take the requested host text path");
+                *chunks += 1;
+                *count += toks.len();
+            }
+        }
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
@@ -1478,11 +1518,12 @@ mod tests {
 
     struct StubBackend {
         next_addr: AtomicU64,
+        reject_upload: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), reject_upload: None })
         }
     }
 
@@ -1494,7 +1535,10 @@ mod tests {
             let addr = self.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok(Buf::new(addr, len, ()))
         }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.reject_upload.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)), "injected test upload error");
+            Ok(())
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
         fn dtod(&self, _src: &Buf, _src_off: usize, _dst: &Buf, _dst_off: usize, _bytes: usize) -> anyhow::Result<()> { Ok(()) }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
@@ -1655,6 +1699,64 @@ mod tests {
         assert!(!b.pf.as_ref().unwrap().pack_text);
         a.set_prefill_packed_text(false);
         assert!(!a.pf.as_ref().unwrap().pack_text);
+    }
+
+    #[test]
+    fn bench_arm_observes_actual_chunks_restores_mode_and_cannot_reuse_a_reset_instance() {
+        let path = write_tiny_qwen3_gguf("hostpack_arm_once");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        for packed in [false, true] {
+            let mut g = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+            g.short = 1;
+            g.set_prefill_packed_text(!packed);
+            let (_, chunks, rows) = g.bench_text_pack_arm(&[1, 2, 3, 4, 5], packed).unwrap();
+            assert_eq!((chunks, rows), (3, 5));
+            assert_eq!(g.pf.as_ref().unwrap().pack_text, !packed);
+            g.reset().unwrap();
+            assert!(g.bench_text_pack_arm(&[1, 2], !packed).is_err());
+        }
+    }
+
+    #[test]
+    fn bench_arm_rejects_silent_stock_and_restores_mode_on_backend_error() {
+        let path = write_tiny_qwen3_gguf("hostpack_arm_fail");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), reject_upload: Some(fail.clone()) });
+        let mut g = GpuModel::load(&m, backend, 64, 2, 0, 0).unwrap();
+        g.short = 1;
+        // A claimed packed arm selecting stock must not count this as an observed packed chunk.
+        g.pf.as_mut().unwrap().text_arm = super::TextArm::Active { requested: true, chunks: 0, rows: 0 };
+        assert!(g.prefill_chunk(&[1, 2], None, None).unwrap_err().to_string().contains("requested host text path"));
+        assert!(matches!(g.pf.as_ref().unwrap().text_arm, super::TextArm::Active { chunks: 0, rows: 0, .. }));
+        g.pf.as_mut().unwrap().text_arm = super::TextArm::Idle;
+        fail.store(true, Ordering::Relaxed);
+        let err = g.bench_text_pack_arm(&[1, 2], true).unwrap_err();
+        assert!(format!("{err:#}").contains("injected test upload error"));
+        assert!(!g.pf.as_ref().unwrap().pack_text);
+        assert!(matches!(g.pf.as_ref().unwrap().text_arm, super::TextArm::Used));
+    }
+
+    #[test]
+    fn bench_arm_refuses_short_cached_used_slot_and_no_scratch() {
+        let path = write_tiny_qwen3_gguf("hostpack_arm_reject");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut g = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+        assert!(g.bench_text_pack_arm(&[1, 2], true).is_err()); // below normal short threshold
+        g.short = 1;
+        g.prompt_cache_path = Some("unused".into());
+        assert!(g.bench_text_pack_arm(&[1, 2], true).is_err());
+        g.prompt_cache_path = None; g.pos = 1;
+        assert!(g.bench_text_pack_arm(&[1, 2], true).is_err());
+        let mut no_pf = GpuModel::load(&m, StubBackend::new(), 64, 0, 0, 0).unwrap();
+        no_pf.short = 1;
+        assert!(no_pf.bench_text_pack_arm(&[1, 2], true).is_err());
+        let mut multi = GpuModel::load_slots(&m, StubBackend::new(), 64, 2, 0, 2).unwrap();
+        multi.short = 1;
+        assert!(multi.bench_text_pack_arm(&[1, 2], true).is_err());
     }
 
     #[test]
