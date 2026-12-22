@@ -1,0 +1,19 @@
+# Decode attention: calculate one denominator per head, not one per output lane
+
+**Source experiment only.** Default CUDA, HIP and all other backends keep their existing behavior. No device, Windows, model, NVRTC, accepted-token speed, or SSD result is implied. Base: `aaa67e59aa4df87792b5448706e6a38388b7c9de`.
+
+The decode attention kernels produce partial values, maxima, and sums per split. `cuda::Gpu::attn` launches one `attn_merge` CTA with 256 lanes for each (query head, token). There are normally 32 splits for long single-sequence GQA; the short regime uses 16 and row batching can override the number. `step`, `gq_min`, and the head-dependent stride still pick the actual input row exactly as before. No QSA score, attention mask, KV mapping, split count, draft count or selection changes.
+
+In the original kernel source **every lane** folds the same split maxima into M, then folds the same weighted sums into L in ascending split order. The following coordinate-specific value reductions and optional output gate, inverse WHT, and quantization depend on that same L. The option cooperatively stages the split sums, has lane zero do the two original *ordered* FP32 folds and publishes the scalars. All active splits still compute one exponential per weight in parallel. There is deliberately **no** reduction tree, reassociation, change to softmax or approximation. Source after `for (int d = threadIdx.x; d < hd; ...)` is byte-identical to the base.
+
+At 32 splits, the original source expresses 256 × 32 = 8,192 per-lane raw split-sum reads and 8,192 per-lane split comparisons per CTA (exclusive of the optional sink). The candidate expresses 32 of each. These are **source-level lane counts**. The baseline uses warp broadcasts, caches, and the compiler can eliminate work for lanes without a live output coordinate. These are not DRAM reads, GPU instructions, an overall 256x speedup, or a hardware performance prediction. New costs are one CTA barrier and 258 extra shared f32 scalars (1,032 bytes). Coalescing, occupancy, leader latency, and actual wall time could make this slower. No CPU/GPU waits, KV accesses, inter-stream dependencies, or kernel launches were removed. In particular, owner/process fences and the CPU expert fallback's completion check may not be dropped on the evidence from this experiment.
+
+### Verification
+
+```sh
+python3 tools/check_attn_merge_once.py --selftest-mutants
+```
+
+Git, Python 3 and a host C++20 compiler supporting coroutines are sufficient. This CPU tool extracts the original and modified normalization from the actual CUDA source; it runs all 256 lanes with shuffled scheduling and checked CTA barriers. For both FP contraction settings it compares weights, every lane's denominator, and every pre-gate output word bit for bit. It checks row/head strides, sink on/off, empty splits and both length regimes, strong rounding/tie cases, zero, signed zero, infinity, subnormals, and synthetic NaN propagation plus sentinels. Source-bound comparisons also ensure HIP/disabled preprocessing is identical with the inverse-WHT option on or off. The unchanged post-normalization gate, quantization and WHT are not emulated. No GPU or timing comparison is part of this test.
+
+For a **future authorized target A/B**, leave the default run unchanged. Start a separate candidate process with exactly the same NVRTC options plus `-DSTRATA_ATTN_MERGE_ONCE=1` in the existing `STRATA_NVRTC_OPTS`. The options participate in the cubin cache key. Confirm the real CUDA backend and math profile; check split weights, final FP32 attention output, quantized output and WHT paths for the actual KV mode plus final ordered accepted IDs, with and without graph capture, before evaluating duration. Measure both kernel and full accepted decode on identical inputs and warm/cold states. Reject activation on parity failure or net slowdown.
