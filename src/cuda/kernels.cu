@@ -5838,6 +5838,33 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 #if V_MODE >= 4
     __shared__ float ro[512];  // ungated attention output in the rotated domain (hd <= 512)
 #endif
+#if !STRATA_HIP && defined(STRATA_ATTN_MERGE_ONCE) && STRATA_ATTN_MERGE_ONCE == 1
+    // A head's max and denominator are identical for every output lane. Stage each split's
+    // two scalars, retain the original arithmetic order, and publish the resulting denominator.
+    __shared__ float split_l[256], head_m, head_l;
+    if (threadIdx.x < ns) {
+        ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
+        split_l[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd + 1];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = -INFINITY;
+        for (int s = 0; s < ns; s++) m = fmaxf(m, ws[s]);
+        if (sink) m = fmaxf(m, sink[h]);
+        head_m = m;
+    }
+    __syncthreads();
+    if (threadIdx.x < ns) ws[threadIdx.x] = expf(ws[threadIdx.x] - head_m);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float den = 0.0f;
+        for (int s = 0; s < ns; s++) den += split_l[s] * ws[s];
+        if (sink) den += expf(sink[h] - head_m);
+        head_l = den;
+    }
+    __syncthreads();
+    const float L = head_l;
+#else
     if (threadIdx.x < ns) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
     __syncthreads();
     float M = -INFINITY, L = 0.0f;
@@ -5848,6 +5875,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
     __syncthreads();
     for (int s = 0; s < ns; s++) L += pp[s * (hd + 2) + hd + 1] * ws[s];
     if (sink) L += expf(sink[h] - M);
+#endif
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float o = 0.0f;
         for (int s = 0; s < ns; s++) o += pp[s * (hd + 2) + d] * ws[s];
