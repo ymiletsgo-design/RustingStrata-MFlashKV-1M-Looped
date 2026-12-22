@@ -39,6 +39,7 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
 
 mod host_share;
 mod layer_upload;
+mod mhc_router;
 mod prefill;
 
 use host_share::{HOST_BLOCKS, HostShare};
@@ -760,22 +761,16 @@ impl<'a> GpuModel<'a> {
         let lt_cache = Default::default();
         let lt = |il: usize, s: &str| layer_upload::cached(&lt_cache, &m.w, il, s, |t| gpu.upload(t));
         let mhc_rows = chunk.min(ctx).max(TMAX);
-        let mhc_cache = std::cell::RefCell::new(HashMap::<(usize, String), MhcRouter>::new());
-        let mhc_load = |il: usize, prefix: &str| -> anyhow::Result<MhcRouter> {
-            let p = c.phys_layer.get(il).copied().unwrap_or(il);
-            if p != il && !m.w.g.tensors.contains_key(&format!("blk.{il}.{prefix}.weight")) {
-                if let Some(cached) = mhc_cache.borrow().get(&(p, prefix.to_string())) {
-                    return Ok(cached.clone());
-                }
-            }
-            let weight = lt(il, &format!("{prefix}.weight"))?;
-            let bias = m.w.layer(il, &format!("{prefix}.bias"))?.to_f32();
-            let out_dim = bias.len();
-            let buf = gpu.zeros::<f32>(32 + mhc_rows * out_dim.max(24))?;
-            gpu.put(&bias, &buf, 0)?;
-            let router = MhcRouter { weight, buf, out_dim };
-            mhc_cache.borrow_mut().insert((p, prefix.to_string()), router.clone());
-            Ok(router)
+        let mhc_cache = mhc_router::Cache::default();
+        let mhc_load = |il: usize, prefix: &'static str| -> anyhow::Result<MhcRouter> {
+            mhc_router::cached(&mhc_cache, &m.w, il, prefix, |matrix_name, bias| {
+                let weight = lt(il, matrix_name)?;
+                let bias = bias.to_f32();
+                let out_dim = bias.len();
+                let buf = gpu.zeros::<f32>(32 + mhc_rows * out_dim.max(24))?;
+                gpu.put(&bias, &buf, 0)?;
+                Ok(MhcRouter { weight, buf, out_dim })
+            })
         };
         let hc_read = |p: &str| -> anyhow::Result<HcRead> {
             let t = |s: &str| up(&format!("{p}{s}.weight"));
