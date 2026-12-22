@@ -1981,12 +1981,18 @@ impl<'a> GpuModel<'a> {
         let t = self.tail();
         let g = &t.gpu;
         g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
-        let mut am: Vec<u32> = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
+        // The kernels store whole native-endian i32 words. Reading their bits as u32 is the same
+        // as the original signed-to-unsigned cast. Keep the read/wait here, including on retries.
+        let mut inline = [0u32; TMAX];
+        let mut large;
+        let am: &mut [u32] = if nt <= inline.len() { &mut inline[..nt] }
+            else { large = vec![0u32; nt]; &mut large }; // preserve callers wider than this engine's current bound.
+        g.get_into(&t.amax, 0, am)?;
         if t.finish(nt, gq_min(self.pos, nt), None)? {
             g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
-            am = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
+            g.get_into(&t.amax, 0, am)?;
         }
-        let n = keep(&am);
+        let n = keep(am);
         let t3 = prof.then(std::time::Instant::now);
         self.after_forward(nt)?;
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
@@ -3661,8 +3667,10 @@ impl<'a> GpuModel<'a> {
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
         if self.m.loras.is_empty() { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
-        let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
-        if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
+        let mut one = [0u32; 1];
+        if head { g.get_into(&self.amax, 0, &mut one)?; } else if !is_eagle { g.sync()?; }
+        if self.finish(nt, gq, Some((hid, head, short_on)))? && head { self.gpu.get_into(&self.amax, 0, &mut one)?; }
+        let mut d = one[0];
         let h = self.mtp.as_mut().unwrap();
         h.pos += nt;
         if let Some(eg) = &h.eagle {

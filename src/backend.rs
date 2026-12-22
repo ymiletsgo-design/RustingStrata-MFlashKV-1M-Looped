@@ -797,11 +797,17 @@ impl<'a> dyn Backend + 'a {
         self.htod(b, dst, at * size_of::<T>())
     }
 
+    /// Read directly into existing storage; the same synchronous byte transfer as `get`.
+    pub(crate) fn get_into<T: Plain>(&self, src: &Buf, at: usize, out: &mut [T]) -> anyhow::Result<()> {
+        // Plain has no padding and permits every bit pattern. Only out's initialized slice is exposed.
+        let b = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), size_of_val(out)) };
+        self.dtoh(src, at * size_of::<T>(), b)
+    }
+
     /// `n` values of `T` from `src`, starting at element `at`.
     pub fn get<T: Plain>(&self, src: &Buf, at: usize, n: usize) -> anyhow::Result<Vec<T>> {
         let mut v = vec![T::default(); n];
-        let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * size_of::<T>()) };
-        self.dtoh(src, at * size_of::<T>(), b)?;
+        self.get_into(src, at, &mut v)?;
         Ok(v)
     }
 }
