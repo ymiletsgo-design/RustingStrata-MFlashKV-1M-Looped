@@ -634,6 +634,10 @@ fn kernel_names() -> Vec<String> {
     v
 }
 
+// Use the very same list the HIP module looks up; avoid a second registry for the export test.
+#[cfg(test)]
+pub(crate) fn required_kernel_names_for_test() -> Vec<String> { kernel_names() }
+
 /// Whether `compat.h` defines `STRATA_WMMA` for `arch`, so `kernels.cu` compiles its WMMA paths when
 /// `STRATA_HIP_WMMA` is not 0 (`GEMM_WMMA`).
 fn wmma_arch(arch: &str) -> bool {
