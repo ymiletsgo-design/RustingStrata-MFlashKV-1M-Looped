@@ -452,6 +452,35 @@ pub fn trim_working_set() {
     }
 }
 
+/// Starts reading multiple mapped byte ranges into the page cache in one call on Windows.
+pub fn prefetch_ranges(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Range { va: usize, n: usize }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
+        }
+        let mut rs = Vec::with_capacity(ranges.len());
+        for &(p, n) in ranges {
+            if n == 0 { continue; }
+            let va = p & !4095;
+            rs.push(Range { va, n: (p + n) - va });
+        }
+        if !rs.is_empty() {
+            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), rs.len(), rs.as_ptr(), 0) };
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for &(p, n) in ranges {
+            if n > 0 { will_need(p, n); }
+        }
+    }
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
@@ -562,30 +591,391 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
     }
 }
 
-/// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
-/// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
-/// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
-/// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
-/// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
-// Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Which I/O transport `Model::ple_embed_batch` uses for cold rows on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleIoMode {
+    Iocp,
+    Prefetch,
+    Mmap,
+}
+
+pub fn ple_io_mode() -> PleIoMode {
+    match std::env::var("STRATA_PLE_IO").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("iocp") | Some("direct") => PleIoMode::Iocp,
+        Some("prefetch") => PleIoMode::Prefetch,
+        Some("mmap") | Some("0") => PleIoMode::Mmap,
+        _ => {
+            if cfg!(windows) && !fits_ram() {
+                PleIoMode::Prefetch
+            } else {
+                PleIoMode::Mmap
+            }
+        }
+    }
+}
+
+/// Rows of a mapped table read from its file past the page cache and OS readahead:
+/// - Linux: `pread` with `O_DIRECT`.
+/// - Windows: Win32 `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` + `IOCP` batched parallel reads.
+#[cfg(windows)]
+mod win_direct {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::Mutex;
+
+    pub const PAGE: usize = 4096;
+    const MAX_QD: usize = 128;
+    const MAX_COALESCE: usize = 32; // 128 KiB max contiguous transfer
+
+    type Handle = isize;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x1;
+    const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x2;
+    const ERROR_IO_PENDING: u32 = 997;
+    const ERROR_HANDLE_EOF: u32 = 38;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset_low: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OverlappedEntry {
+        completion_key: usize,
+        lp_overlapped: *mut Overlapped,
+        internal: usize,
+        bytes_transferred: u32,
+    }
+
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *mut c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: Handle,
+        ) -> Handle;
+        fn CreateIoCompletionPort(file: Handle, existing: Handle, key: usize, threads: u32) -> Handle;
+        fn SetFileCompletionNotificationModes(file: Handle, flags: u8) -> i32;
+        fn ReadFile(file: Handle, buf: *mut c_void, len: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
+        fn GetQueuedCompletionStatusEx(
+            port: Handle,
+            entries: *mut OverlappedEntry,
+            count: u32,
+            removed: *mut u32,
+            timeout_ms: u32,
+            alertable: i32,
+        ) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    struct AlignedBuf {
+        ptr: *mut u8,
+        cap: usize,
+    }
+    unsafe impl Send for AlignedBuf {}
+    impl AlignedBuf {
+        fn empty() -> Self { Self { ptr: ptr::null_mut(), cap: 0 } }
+        fn ensure(&mut self, bytes: usize) -> io::Result<*mut u8> {
+            let need = bytes.max(PAGE).next_multiple_of(PAGE);
+            if self.cap < need {
+                if !self.ptr.is_null() {
+                    unsafe { std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align_unchecked(self.cap, PAGE)) };
+                }
+                let layout = std::alloc::Layout::from_size_align(need, PAGE)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let p = unsafe { std::alloc::alloc(layout) };
+                if p.is_null() { return Err(io::ErrorKind::OutOfMemory.into()); }
+                self.ptr = p;
+                self.cap = need;
+            }
+            Ok(self.ptr)
+        }
+    }
+    impl Drop for AlignedBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align_unchecked(self.cap, PAGE)) };
+            }
+        }
+    }
+
+    struct Slot {
+        ov: Overlapped,
+        expected: u32,
+        buf_off: usize,
+    }
+
+    struct Scratch {
+        slots: Box<[Slot]>,
+        entries: Vec<OverlappedEntry>,
+        free: Vec<usize>,
+        pages: Vec<u64>,
+        runs: Vec<(u64, u32, usize)>, // (start_page, n_pages, buf_page_idx)
+        buf: AlignedBuf,
+    }
+
+    pub struct WinDirectRows {
+        file: Handle,
+        iocp: Handle,
+        skip_on_success: bool,
+        at: u64,
+        row: usize,
+        scratch: Mutex<Scratch>,
+    }
+    unsafe impl Send for WinDirectRows {}
+    unsafe impl Sync for WinDirectRows {}
+
+    impl Drop for WinDirectRows {
+        fn drop(&mut self) {
+            unsafe {
+                if self.iocp != 0 && self.iocp != INVALID_HANDLE_VALUE { CloseHandle(self.iocp); }
+                if self.file != INVALID_HANDLE_VALUE { CloseHandle(self.file); }
+            }
+        }
+    }
+
+    impl WinDirectRows {
+        pub fn open(path: &Path, at: u64, row: usize) -> io::Result<Self> {
+            let mut wpath: Vec<u16> = path.as_os_str().encode_wide().collect();
+            wpath.push(0);
+            let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_NO_BUFFERING;
+            let file = unsafe {
+                CreateFileW(wpath.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null_mut(), OPEN_EXISTING, flags, 0)
+            };
+            if file == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let iocp = unsafe { CreateIoCompletionPort(file, 0, 0, 0) };
+            if iocp == 0 {
+                let e = io::Error::last_os_error();
+                unsafe { CloseHandle(file); }
+                return Err(e);
+            }
+            let skip_on_success = unsafe {
+                SetFileCompletionNotificationModes(file, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0
+            };
+            let slots: Box<[Slot]> = (0..MAX_QD)
+                .map(|_| Slot {
+                    ov: Overlapped { internal: 0, internal_high: 0, offset_low: 0, offset_high: 0, h_event: 0 },
+                    expected: 0,
+                    buf_off: 0,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let scratch = Scratch {
+                slots,
+                entries: vec![OverlappedEntry { completion_key: 0, lp_overlapped: ptr::null_mut(), internal: 0, bytes_transferred: 0 }; 64],
+                free: Vec::with_capacity(MAX_QD),
+                pages: Vec::with_capacity(256),
+                runs: Vec::with_capacity(128),
+                buf: AlignedBuf::empty(),
+            };
+            Ok(Self { file, iocp, skip_on_success, at, row, scratch: Mutex::new(scratch) })
+        }
+
+        pub fn read_batch(&self, rows: &[usize], mut on_row: impl FnMut(usize, &[u8])) -> io::Result<()> {
+            if rows.is_empty() { return Ok(()); }
+            let mut sc = self.scratch.lock().unwrap();
+            let row_len = self.row;
+            let at = self.at;
+
+            // Collect all 4 KiB pages touched by the requested rows (handles rows crossing a 4 KiB boundary).
+            sc.pages.clear();
+            for &r in rows {
+                let o = at + (r as u64) * (row_len as u64);
+                let p0 = o >> 12;
+                let p1 = (o + row_len as u64 - 1) >> 12;
+                sc.pages.push(p0);
+                if p1 != p0 { sc.pages.push(p1); }
+            }
+            sc.pages.sort_unstable();
+            sc.pages.dedup();
+            let n_pages = sc.pages.len();
+            let buf_ptr = sc.buf.ensure(n_pages * PAGE)?;
+
+            // Coalesce consecutive pages into runs up to MAX_COALESCE (128 KiB).
+            sc.runs.clear();
+            let mut i = 0;
+            while i < n_pages {
+                let p0 = sc.pages[i];
+                let mut len = 1usize;
+                while i + len < n_pages && len < MAX_COALESCE && sc.pages[i + len] == p0 + len as u64 {
+                    len += 1;
+                }
+                sc.runs.push((p0, len as u32, i));
+                i += len;
+            }
+
+            let Scratch { slots, entries, free, runs, .. } = &mut *sc;
+            free.clear();
+            for s in (0..MAX_QD).rev() { free.push(s); }
+            let slots_base = slots.as_mut_ptr();
+            let mut next_run = 0usize;
+            let mut inflight = 0usize;
+            let mut first_err: Option<io::Error> = None;
+
+            let reap = |min_reap: usize, inflight: &mut usize, free: &mut Vec<usize>, entries: &mut [OverlappedEntry], buf_ptr: *mut u8| -> io::Result<()> {
+                let mut reaped = 0usize;
+                while reaped < min_reap && *inflight > 0 {
+                    let mut removed = 0u32;
+                    let ok = unsafe {
+                        GetQueuedCompletionStatusEx(self.iocp, entries.as_mut_ptr(), entries.len() as u32, &mut removed, 30000, 0)
+                    };
+                    if ok == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    for e in &entries[..removed as usize] {
+                        let sid = unsafe { (e.lp_overlapped as *const Slot).offset_from(slots_base) as usize };
+                        let sl = unsafe { &*slots_base.add(sid) };
+                        if e.bytes_transferred < sl.expected {
+                            // Tail page EOF: zero the remainder so callers never see stale bytes.
+                            unsafe {
+                                ptr::write_bytes(buf_ptr.add(sl.buf_off + e.bytes_transferred as usize), 0, (sl.expected - e.bytes_transferred) as usize);
+                            }
+                        }
+                        free.push(sid);
+                        *inflight -= 1;
+                        reaped += 1;
+                    }
+                }
+                Ok(())
+            };
+
+            while next_run < runs.len() || inflight > 0 {
+                while next_run < runs.len() && !free.is_empty() {
+                    let sid = free.pop().unwrap();
+                    let (p0, rlen, buf_pg) = runs[next_run];
+                    next_run += 1;
+                    let sl = unsafe { &mut *slots_base.add(sid) };
+                    let byte_off = p0 << 12;
+                    sl.ov = Overlapped {
+                        internal: 0,
+                        internal_high: 0,
+                        offset_low: byte_off as u32,
+                        offset_high: (byte_off >> 32) as u32,
+                        h_event: 0,
+                    };
+                    sl.expected = rlen * PAGE as u32;
+                    sl.buf_off = buf_pg * PAGE;
+                    let dst = unsafe { buf_ptr.add(sl.buf_off) };
+                    let ok = unsafe { ReadFile(self.file, dst as *mut c_void, sl.expected, ptr::null_mut(), &mut sl.ov) };
+                    if ok == 0 {
+                        let gle = unsafe { GetLastError() };
+                        if gle == ERROR_IO_PENDING {
+                            inflight += 1;
+                        } else if gle == ERROR_HANDLE_EOF {
+                            unsafe { ptr::write_bytes(dst, 0, sl.expected as usize); }
+                            free.push(sid);
+                        } else {
+                            free.push(sid);
+                            if first_err.is_none() {
+                                first_err = Some(io::Error::from_raw_os_error(gle as i32));
+                            }
+                        }
+                    } else if self.skip_on_success {
+                        let xfer = sl.ov.internal_high as usize;
+                        if xfer < sl.expected as usize {
+                            unsafe { ptr::write_bytes(dst.add(xfer), 0, sl.expected as usize - xfer); }
+                        }
+                        free.push(sid);
+                    } else {
+                        inflight += 1;
+                    }
+                }
+                if inflight > 0 {
+                    let need = if next_run < runs.len() { 1 } else { inflight };
+                    if let Err(e) = reap(need, &mut inflight, free, entries, buf_ptr) {
+                        if first_err.is_none() { first_err = Some(e); }
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+
+            // Scatter requested rows back (copy only when a row straddles two non-contiguous sorted pages).
+            let buf_slice = unsafe { std::slice::from_raw_parts(buf_ptr, n_pages * PAGE) };
+            let mut tmp = Vec::with_capacity(row_len);
+            for (idx, &r) in rows.iter().enumerate() {
+                let o = at + (r as u64) * (row_len as u64);
+                let p0 = o >> 12;
+                let off0 = (o & 4095) as usize;
+                let pg_i0 = sc.pages.binary_search(&p0).unwrap();
+                if off0 + row_len <= PAGE {
+                    let base = pg_i0 * PAGE + off0;
+                    on_row(idx, &buf_slice[base..base + row_len]);
+                } else {
+                    let p1 = p0 + 1;
+                    let pg_i1 = sc.pages.binary_search(&p1).unwrap();
+                    let first = PAGE - off0;
+                    tmp.clear();
+                    tmp.extend_from_slice(&buf_slice[pg_i0 * PAGE + off0..pg_i0 * PAGE + PAGE]);
+                    tmp.extend_from_slice(&buf_slice[pg_i1 * PAGE..pg_i1 * PAGE + (row_len - first)]);
+                    on_row(idx, &tmp);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
+#[cfg(windows)]
+pub struct DirectRows { win: win_direct::WinDirectRows }
+#[cfg(not(any(target_os = "linux", windows)))]
+#[allow(dead_code)]
+pub struct DirectRows { _unused: () }
 
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_variables))]
     pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
-        let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
-            Some("0") => false,
-            Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
-                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
-        };
-        if !on { return None; }
+        #[cfg(windows)]
+        {
+            if ple_io_mode() != PleIoMode::Iocp {
+                return None;
+            }
+            match win_direct::WinDirectRows::open(path, at, row) {
+                Ok(win) => {
+                    crate::say!("PLE direct I/O: Win32 NO_BUFFERING IOCP on {} ({row} B/row, STRATA_PLE_IO=prefetch|mmap overrides)", path.display());
+                    return Some(DirectRows { win });
+                }
+                Err(e) => crate::say!("PLE Win32 IOCP open of {}: {e}; falling back to mapped reads", path.display()),
+            }
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
+            let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
+                Some("0") => false,
+                Some(_) => true,
+                None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+                    .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
+            };
+            if !on { return None; }
             use std::os::unix::fs::OpenOptionsExt;
-            // O_DIRECT differs between architectures.
             const O_DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o200000 }
                 else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
             match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
@@ -596,11 +986,52 @@ impl DirectRows {
                 Err(e) => crate::say!("O_DIRECT open of {}: {e}; its rows are read through the map", path.display()),
             }
         }
+        #[allow(unreachable_code)]
         None
     }
 
-    /// The bytes of row `r`, read into `buf` (whole 4 KiB pages, as O_DIRECT needs).
+    #[cfg(windows)]
+    pub fn open_win_iocp(path: &std::path::Path, at: u64, row: usize) -> std::io::Result<DirectRows> {
+        Ok(DirectRows { win: win_direct::WinDirectRows::open(path, at, row)? })
+    }
+
+    /// Read a batch of rows in parallel and invoke `on_row(idx_in_rows, raw_row_bytes)` for each.
+    pub fn read_batch(&self, rows: &[usize], on_row: impl FnMut(usize, &[u8])) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            return self.win.read_batch(rows, on_row);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = Vec::new();
+            for (idx, &r) in rows.iter().enumerate() {
+                let b = self.read(r, &mut buf)?;
+                on_row(idx, b);
+            }
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (rows, &mut on_row);
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// The bytes of row `r`, read into `buf` (whole 4 KiB pages, as O_DIRECT/NO_BUFFERING needs).
     pub fn read<'b>(&self, r: usize, buf: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
+        #[cfg(windows)]
+        {
+            let mut out = None;
+            self.win.read_batch(&[r], |_, b| {
+                buf.clear();
+                buf.extend_from_slice(b);
+                out = Some(b.len());
+            })?;
+            return match out {
+                Some(n) => Ok(&buf[..n]),
+                None => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            };
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -620,7 +1051,7 @@ impl DirectRows {
             }
             Ok(&buf[s + start..s + start + self.row])
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
     }
 }
@@ -646,6 +1077,47 @@ fn btrfs_compression_reads_super_options() {
     let on = |p: &str| btrfs_compressed_in(std::path::Path::new(p), m);
     assert!(on("/home/u/a.gguf") && on("/mnt/f/a.gguf"));
     assert!(!on("/mnt/m/a.gguf") && !on("/mnt/x/a.gguf"));
+}
+
+#[cfg(windows)]
+#[test]
+fn win_direct_rows_read_batch_bit_exact_including_page_boundary() {
+    let path = std::env::temp_dir().join(format!("strata_win_direct_rows_{}.bin", std::process::id()));
+    let row = 72usize; // Same as Qwen4 IQ4_NL row size
+    let at = 32usize;  // Unaligned tensor start (forces rows to straddle 4 KiB page boundaries!)
+    let n_rows = 2000usize;
+    let total = at + n_rows * row;
+    let mut data = vec![0u8; total];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131)).wrapping_add(i >> 8).wrapping_mul(17)) as u8;
+    }
+    std::fs::write(&path, &data).unwrap();
+
+    let dr = DirectRows::open_win_iocp(&path, at as u64, row).unwrap();
+    // Pick rows crossing 4 KiB boundary (row 56: 32+56*72 = 4064..4136!), duplicates, row 0, and last row.
+    let mut query = vec![56usize, 0, n_rows - 1, 56, 113, 170, 500, 1234, 1999, 1];
+    // Find every row that actually straddles a 4 KiB boundary and test them too.
+    for r in 0..n_rows {
+        let o = at + r * row;
+        if (o >> 12) != ((o + row - 1) >> 12) {
+            query.push(r);
+        }
+    }
+    let mut got = vec![vec![0u8; row]; query.len()];
+    dr.read_batch(&query, |idx, b| {
+        assert_eq!(b.len(), row);
+        got[idx].copy_from_slice(b);
+    }).unwrap();
+    for (idx, &r) in query.iter().enumerate() {
+        let off = at + r * row;
+        assert_eq!(&got[idx][..], &data[off..off + row], "mismatch at row {r} (idx {idx})");
+    }
+    // Single row helper must also match.
+    let mut single = Vec::new();
+    let s = dr.read(56, &mut single).unwrap();
+    assert_eq!(s, &data[at + 56 * row..at + 57 * row]);
+    drop(dr);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[cfg(target_os = "linux")]

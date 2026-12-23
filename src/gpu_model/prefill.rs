@@ -482,7 +482,7 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
+                let pe = if self.ple_ring.is_some() { self.m.ple_embed_batch(&mut self.ple_prev, toks) } else { vec![] };
                 owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
                 (&owned.0, &owned.1)
             }
@@ -786,6 +786,20 @@ impl GpuModel<'_> {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
+                    let cur_pos = if let Some(mh) = mtp.filter(|_| il == c.n_layer) { mh.pos } else { self.pos };
+                    if self.mtp_local_qsa && il == c.n_layer {
+                        // Resident ring KV window for MTP Layer 40: only store K/V into the ring and skip Q/attn/FFN during prefill!
+                        g.gemm_dense(k, t, hm, ne, kraw, kv, 0)?;
+                        g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                        g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                        if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
+                        let cap = crate::mflashkv::MTP_LOCAL_CAP;
+                        let phys: Vec<i32> = (0..t).map(|r| ((cur_pos + r) % cap) as i32).collect();
+                        let wpos = self.qsa.as_ref().unwrap().ring_wpos.as_ref().unwrap();
+                        g.put(&phys, wpos, 0)?;
+                        g.kv_store_paged(kk, vv, kc_cur.addr(), vc_cur.addr(), kv, t, wpos.addr(), hd)?;
+                        continue;
+                    }
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
                     if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
@@ -793,7 +807,6 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    let cur_pos = if let Some(mh) = mtp.filter(|_| il == c.n_layer) { mh.pos } else { self.pos };
                     let mf_layer = self.mflashkv.is_some() && qsa.is_some();
                     if mf_layer {
                         self.mflashkv_prefill_store(mf_il, cur_pos, t, kk, vv, kc_cur, vc_cur, kv, hd)?;
@@ -817,7 +830,9 @@ impl GpuModel<'_> {
                             };
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            if b.q8 {
+                            if b.q4 {
+                                g.qsa_pool_q4(ik, r_addr, p_addr, a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, b.nbs)?;
+                            } else if b.q8 {
                                 g.qsa_pool_q8(ik, r_addr, p_addr, a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, b.nbs)?;
                             } else {
                                 g.qsa_pool(ik, r_addr, p_addr, a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
@@ -830,12 +845,24 @@ impl GpuModel<'_> {
                                 let nb_cur = ((cur_pos + t).saturating_sub(1) / super::QSA_POOL) + 1;
                                 let mw_use = if mf_layer { nb_cur.div_ceil(32).max(1).min(b.mw) } else { b.mw };
                                 for r0 in (0..t).step_by(b.qsa_rows) {
-                                    if b.q8 {
-                                        g.qsa_select_q8(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, b.mask.addr() + (4 * r0 * mw_use) as u64,
-                                                        step, r0, b.qsa_rows.min(t - r0), b.nbs, b.top, 0, mw_use)?;
+                                    let rcnt = b.qsa_rows.min(t - r0);
+                                    let mask_row = b.mask.addr() + (4 * r0 * mw_use) as u64;
+                                    let use_fast = b.fast_sel.is_some() && (cur_pos + t) >= super::QSA_FAST_SEL_MIN_POS;
+                                    let mask_pass = if use_fast { 0 } else { mask_row };
+                                    if b.q4 {
+                                        g.qsa_select_q4(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, mask_pass,
+                                                        step, r0, rcnt, b.nbs, b.top, 0, mw_use)?;
+                                    } else if b.q8 {
+                                        g.qsa_select_q8(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, mask_pass,
+                                                        step, r0, rcnt, b.nbs, b.top, 0, mw_use)?;
                                     } else {
-                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, b.mask.addr() + (4 * r0 * mw_use) as u64,
-                                                     step, r0, b.qsa_rows.min(t - r0), b.nbs, b.top, 0, mw_use)?;
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, p_addr, b.score.addr(), 0, mask_pass,
+                                                     step, r0, rcnt, b.nbs, b.top, 0, mw_use)?;
+                                    }
+                                    if use_fast {
+                                        let fs = b.fast_sel.as_ref().unwrap();
+                                        g.qsa_select_fast(b.score.addr(), 0, mask_row, step, r0, rcnt, b.nbs, b.top, 0, mw_use,
+                                                          fs.ghist.addr(), fs.lo_thr.addr(), fs.cand_cnt.addr(), fs.fallback.addr(), fs.cand_id.addr(), fs.cand_u.addr())?;
                                     }
                                 }
                                 (b.mask.addr(), mw_use)

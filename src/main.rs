@@ -5308,7 +5308,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 let mut last_stream_activity = Instant::now();
                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
-                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+                let fp_on = rusting_strata::fastly_prof::enabled();
+                let fp0 = fp_on.then(rusting_strata::fastly_prof::Snapshot::take);
+                let fp_cpu0 = match r { Runner::Gpu(g) if fp_on => g.cpu_busy_ms(), _ => 0.0 };
+                let fp_hm0 = hits(r).unwrap_or((0, 0));
+                let fp_d0 = match r { Runner::Gpu(g) if fp_on => g.drafts, _ => (0, 0) };
+                let fp_mf0 = match r { Runner::Gpu(g) if fp_on => g.mflashkv_prof_stats(), _ => (0, 0, 0, 0, Default::default()) };
+                if fp_on { rusting_strata::fastly_prof::IN_DECODE.store(true, std::sync::atomic::Ordering::Relaxed); }
+                let dec_res = decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
                     k += 1;
@@ -5330,7 +5337,35 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         }
                     }
                     Ok(hold.stopped)
-                })
+                });
+                if fp_on {
+                    rusting_strata::fastly_prof::IN_DECODE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(fp0) = fp0 {
+                        let fp1 = rusting_strata::fastly_prof::Snapshot::take();
+                        let fp_cpu1 = match r { Runner::Gpu(g) => g.cpu_busy_ms(), _ => 0.0 };
+                        let fp_hm1 = hits(r).unwrap_or((0, 0));
+                        let fp_d1 = match r { Runner::Gpu(g) => g.drafts, _ => (0, 0) };
+                        let fp_mf1 = match r { Runner::Gpu(g) => g.mflashkv_prof_stats(), _ => (0, 0, 0, 0, Default::default()) };
+                        let line = fp0.format_delta(
+                            &fp1,
+                            k,
+                            t1.elapsed().as_secs_f64() * 1e3,
+                            (fp_cpu1 - fp_cpu0).max(0.0),
+                            fp_hm1.0.saturating_sub(fp_hm0.0),
+                            fp_hm1.1.saturating_sub(fp_hm0.1),
+                            fp_d1.0.saturating_sub(fp_d0.0),
+                            fp_d1.1.saturating_sub(fp_d0.1),
+                            fp_mf1.0.saturating_sub(fp_mf0.0),
+                            fp_mf1.1.saturating_sub(fp_mf0.1),
+                            fp_mf1.2.saturating_sub(fp_mf0.2),
+                            fp_mf1.4.read_blocks.saturating_sub(fp_mf0.4.read_blocks),
+                            fp_mf1.4.read_ns.saturating_sub(fp_mf0.4.read_ns) as f64 / 1e6,
+                            fp_mf1.4.write_blocks.saturating_sub(fp_mf0.4.write_blocks),
+                        );
+                        say!("{line}");
+                    }
+                }
+                dec_res
             })();
             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
             term::server_quality(hits(r), draft_counts);

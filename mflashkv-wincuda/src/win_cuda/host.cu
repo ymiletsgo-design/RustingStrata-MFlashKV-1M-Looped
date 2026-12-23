@@ -85,13 +85,19 @@ struct AsyncWriteJob {
 } // namespace
 
 struct MFlashKvFile {
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    HANDLE iocp = nullptr;
+    // Separate read-only and write handles/IOCPs so decode reads never block behind background writes
+    // on a shared mutex (read/write consistency is enforced by drain_if_conflicting on inflight_blocks).
+    HANDLE r_handle = INVALID_HANDLE_VALUE;
+    HANDLE r_iocp = nullptr;
+    bool r_skip_on_success = false;
+    HANDLE w_handle = INVALID_HANDLE_VALUE;
+    HANDLE w_iocp = nullptr;
+    bool w_skip_on_success = false;
+
     uint64_t num_blocks = 0;
     uint32_t queue_depth = 256;
     bool writable = false;
     bool no_buffering = true;
-    bool skip_on_success = false;
 
     std::atomic<uint64_t> read_blocks{0};
     std::atomic<uint64_t> write_blocks{0};
@@ -102,8 +108,45 @@ struct MFlashKvFile {
     std::atomic<uint64_t> async_write_blocks{0};
     std::atomic<uint64_t> errors{0};
 
-    // Synchronizes overlapping reads/writes on the Win32 handle + IOCP.
-    std::mutex io_mu;
+    struct Run {
+        uint64_t start_block;
+        uint32_t first_idx;
+        uint32_t len;
+    };
+    struct SortItem {
+        uint64_t block_id;
+        uint32_t orig_idx;
+    };
+    struct IoChannel {
+        std::mutex mu;
+        std::vector<IoOpSlot> slots;
+        std::vector<OVERLAPPED_ENTRY> entries;
+        std::vector<SortItem> order;
+        std::vector<uint64_t> unique_blocks;
+        std::vector<uint32_t> unique_pos;
+        std::vector<Run> runs;
+        std::vector<uint32_t> free_slots;
+        uint8_t* dma_bounce = nullptr;
+        size_t dma_bounce_bytes = 0;
+
+        uint8_t* ensure_bounce(size_t need) {
+            if (dma_bounce_bytes < need) {
+                if (dma_bounce)
+                    _aligned_free(dma_bounce);
+                dma_bounce = static_cast<uint8_t*>(_aligned_malloc(need, kPageBytes));
+                dma_bounce_bytes = dma_bounce ? need : 0;
+            }
+            return dma_bounce;
+        }
+
+        ~IoChannel() {
+            if (dma_bounce)
+                _aligned_free(dma_bounce);
+        }
+    };
+
+    IoChannel r_ch;
+    IoChannel w_ch;
 
     // Background async write worker (keeps decode path completely non-blocking on KV flushes).
     std::mutex async_mu;
@@ -115,24 +158,11 @@ struct MFlashKvFile {
     bool stop_worker = false;
     std::thread worker;
 
-    // Reusable slot arrays and 4 KiB-aligned plain OS DMA bounce buffer (avoids any WDDM
-    // MmProbeAndLockPages contention with CUDA-pinned host memory during FILE_FLAG_NO_BUFFERING).
-    std::vector<IoOpSlot> slots;
-    std::vector<OVERLAPPED_ENTRY> entries;
-    uint8_t* dma_bounce = nullptr;
-    size_t dma_bounce_bytes = 0;
-
-    uint8_t* ensure_bounce(size_t need) {
-        if (dma_bounce_bytes < need) {
-            if (dma_bounce)
-                _aligned_free(dma_bounce);
-            dma_bounce = static_cast<uint8_t*>(_aligned_malloc(need, kPageBytes));
-            dma_bounce_bytes = dma_bounce ? need : 0;
-        }
-        return dma_bounce;
-    }
-
-    int run_overlapped_locked(bool is_write,
+    int run_overlapped_locked(IoChannel& ch,
+                              HANDLE h,
+                              HANDLE iocp,
+                              bool skip_on_success,
+                              bool is_write,
                               const uint64_t* block_ids,
                               uint8_t* caller_buf,
                               uint32_t count) {
@@ -140,50 +170,95 @@ struct MFlashKvFile {
             return 0;
         if (is_write && !writable)
             return -EACCES;
-
-        const size_t total_bytes = size_t(count) * kPageBytes;
-        uint8_t* aligned_buf = ensure_bounce(total_bytes);
-        if (!aligned_buf)
-            return -ENOMEM;
-        if (is_write)
-            std::memcpy(aligned_buf, caller_buf, total_bytes);
+        if (h == INVALID_HANDLE_VALUE || !iocp)
+            return -EIO;
 
         const auto t0 = Clock::now();
         const uint32_t max_inflight = std::max<uint32_t>(1, std::min<uint32_t>(queue_depth, 1024));
-        if (slots.size() < max_inflight)
-            slots.resize(max_inflight);
-        if (entries.size() < 64)
-            entries.resize(64);
+        if (ch.slots.size() < max_inflight)
+            ch.slots.resize(max_inflight);
+        if (ch.entries.size() < 64)
+            ch.entries.resize(64);
 
-        // Coalesce consecutive blocks into runs up to kMaxCoalesceBlocks (128 KiB).
-        struct Run {
-            uint64_t start_block;
-            uint32_t first_idx;
-            uint32_t len;
-        };
-        std::vector<Run> runs;
-        runs.reserve(count);
-        for (uint32_t i = 0; i < count;) {
-            uint64_t b0 = block_ids[i];
-            if (b0 >= num_blocks) {
+        // Sort by block_id so out-of-order requests across MTP verify tokens coalesce into contiguous NVMe transfers.
+        ch.order.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t b = block_ids[i];
+            if (b >= num_blocks) {
                 errors.fetch_add(1, std::memory_order_relaxed);
                 return -ERANGE;
             }
+            ch.order[i] = {b, i};
+        }
+        bool already_sorted = true;
+        for (uint32_t i = 1; i < count; ++i) {
+            if (ch.order[i].block_id < ch.order[i - 1].block_id) {
+                already_sorted = false;
+                break;
+            }
+        }
+        if (!already_sorted) {
+            std::sort(ch.order.begin(), ch.order.end(), [](const SortItem& a, const SortItem& b) {
+                return a.block_id < b.block_id || (a.block_id == b.block_id && a.orig_idx < b.orig_idx);
+            });
+        }
+
+        // Deduplicate block_ids into unique_blocks (on write, last orig_idx wins; on read, scatter to all orig_idx).
+        ch.unique_blocks.clear();
+        ch.unique_pos.resize(count);
+        uint32_t uniq = 0;
+        if (is_write) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (i + 1 < count && ch.order[i + 1].block_id == ch.order[i].block_id) {
+                    continue; // newer entry for same block appears later with higher orig_idx
+                }
+                ch.unique_blocks.push_back(ch.order[i].block_id);
+                ch.unique_pos[uniq++] = ch.order[i].orig_idx;
+            }
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (i == 0 || ch.order[i].block_id != ch.order[i - 1].block_id) {
+                    ch.unique_blocks.push_back(ch.order[i].block_id);
+                    ++uniq;
+                }
+                ch.unique_pos[i] = uniq - 1;
+            }
+        }
+
+        const size_t total_bytes = size_t(uniq) * kPageBytes;
+        uint8_t* aligned_buf = ch.ensure_bounce(total_bytes);
+        if (!aligned_buf)
+            return -ENOMEM;
+        if (is_write) {
+            if (already_sorted && uniq == count) {
+                std::memcpy(aligned_buf, caller_buf, total_bytes);
+            } else {
+                for (uint32_t u = 0; u < uniq; ++u) {
+                    std::memcpy(aligned_buf + size_t(u) * kPageBytes,
+                                caller_buf + size_t(ch.unique_pos[u]) * kPageBytes,
+                                kPageBytes);
+                }
+            }
+        }
+
+        // Coalesce consecutive unique blocks into runs up to kMaxCoalesceBlocks (128 KiB).
+        ch.runs.clear();
+        for (uint32_t i = 0; i < uniq;) {
+            uint64_t b0 = ch.unique_blocks[i];
             uint32_t len = 1;
-            while (i + len < count && len < kMaxCoalesceBlocks &&
-                   block_ids[i + len] == b0 + len && (b0 + len) < num_blocks) {
+            while (i + len < uniq && len < kMaxCoalesceBlocks &&
+                   ch.unique_blocks[i + len] == b0 + len && (b0 + len) < num_blocks) {
                 ++len;
             }
-            runs.push_back({b0, i, len});
+            ch.runs.push_back({b0, i, len});
             i += len;
         }
 
         uint32_t next_run = 0;
         uint32_t inflight = 0;
-        std::vector<uint32_t> free_slots;
-        free_slots.reserve(max_inflight);
+        ch.free_slots.clear();
         for (uint32_t s = 0; s < max_inflight; ++s)
-            free_slots.push_back(max_inflight - 1 - s);
+            ch.free_slots.push_back(max_inflight - 1 - s);
 
         int first_err = 0;
         uint64_t syscalls = 0;
@@ -193,7 +268,7 @@ struct MFlashKvFile {
             while (reaped < min_reap && inflight > 0) {
                 ULONG removed = 0;
                 BOOL ok = GetQueuedCompletionStatusEx(
-                    iocp, entries.data(), static_cast<ULONG>(entries.size()), &removed, 30000, FALSE);
+                    iocp, ch.entries.data(), static_cast<ULONG>(ch.entries.size()), &removed, 30000, FALSE);
                 if (!ok) {
                     DWORD gle = GetLastError();
                     std::fprintf(stderr, "MFlashKV IOCP GetQueuedCompletionStatusEx failed: gle=%lu inflight=%u\n",
@@ -202,10 +277,10 @@ struct MFlashKvFile {
                     return -EIO;
                 }
                 for (ULONG k = 0; k < removed; ++k) {
-                    IoOpSlot* psl = reinterpret_cast<IoOpSlot*>(entries[k].lpOverlapped);
-                    uint32_t sid = static_cast<uint32_t>(psl - slots.data());
-                    IoOpSlot& sl = slots[sid];
-                    DWORD xfer = entries[k].dwNumberOfBytesTransferred;
+                    IoOpSlot* psl = reinterpret_cast<IoOpSlot*>(ch.entries[k].lpOverlapped);
+                    uint32_t sid = static_cast<uint32_t>(psl - ch.slots.data());
+                    IoOpSlot& sl = ch.slots[sid];
+                    DWORD xfer = ch.entries[k].dwNumberOfBytesTransferred;
                     if (xfer != sl.expected_bytes) {
                         if (!is_write && xfer < sl.expected_bytes) {
                             std::memset(aligned_buf + size_t(sl.first_req) * kPageBytes + xfer,
@@ -215,7 +290,7 @@ struct MFlashKvFile {
                             errors.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
-                    free_slots.push_back(sid);
+                    ch.free_slots.push_back(sid);
                     --inflight;
                     ++reaped;
                 }
@@ -223,12 +298,12 @@ struct MFlashKvFile {
             return 0;
         };
 
-        while (next_run < runs.size() || inflight > 0) {
-            while (next_run < runs.size() && !free_slots.empty()) {
-                uint32_t sid = free_slots.back();
-                free_slots.pop_back();
-                const Run& r = runs[next_run++];
-                IoOpSlot& sl = slots[sid];
+        while (next_run < ch.runs.size() || inflight > 0) {
+            while (next_run < ch.runs.size() && !ch.free_slots.empty()) {
+                uint32_t sid = ch.free_slots.back();
+                ch.free_slots.pop_back();
+                const Run& r = ch.runs[next_run++];
+                IoOpSlot& sl = ch.slots[sid];
                 std::memset(&sl.ov, 0, sizeof(sl.ov));
                 const uint64_t byte_off = r.start_block * uint64_t(kPageBytes);
                 sl.ov.Offset = static_cast<DWORD>(byte_off & 0xFFFFFFFFULL);
@@ -239,8 +314,8 @@ struct MFlashKvFile {
 
                 uint8_t* ptr = aligned_buf + size_t(r.first_idx) * kPageBytes;
                 BOOL ok = is_write
-                              ? WriteFile(handle, ptr, sl.expected_bytes, nullptr, &sl.ov)
-                              : ReadFile(handle, ptr, sl.expected_bytes, nullptr, &sl.ov);
+                              ? WriteFile(h, ptr, sl.expected_bytes, nullptr, &sl.ov)
+                              : ReadFile(h, ptr, sl.expected_bytes, nullptr, &sl.ov);
                 ++syscalls;
                 if (!ok) {
                     DWORD gle = GetLastError();
@@ -248,13 +323,13 @@ struct MFlashKvFile {
                         ++inflight;
                     } else if (!is_write && gle == ERROR_HANDLE_EOF) {
                         std::memset(ptr, 0, sl.expected_bytes);
-                        free_slots.push_back(sid);
+                        ch.free_slots.push_back(sid);
                     } else {
                         std::fprintf(stderr, "MFlashKV %s failed: gle=%lu block=%llu len=%u\n",
                                      is_write ? "WriteFile" : "ReadFile",
                                      static_cast<unsigned long>(gle),
                                      static_cast<unsigned long long>(r.start_block), r.len);
-                        free_slots.push_back(sid);
+                        ch.free_slots.push_back(sid);
                         if (first_err == 0)
                             first_err = -EIO;
                         errors.fetch_add(1, std::memory_order_relaxed);
@@ -265,14 +340,14 @@ struct MFlashKvFile {
                         if (!is_write && xfer < sl.expected_bytes) {
                             std::memset(ptr + xfer, 0, sl.expected_bytes - xfer);
                         }
-                        free_slots.push_back(sid);
+                        ch.free_slots.push_back(sid);
                     } else {
                         ++inflight;
                     }
                 }
             }
             if (inflight > 0) {
-                uint32_t need = (next_run < runs.size()) ? 1 : inflight;
+                uint32_t need = (next_run < ch.runs.size()) ? 1 : inflight;
                 int rc = reap(need);
                 if (rc != 0 && first_err == 0)
                     first_err = rc;
@@ -281,8 +356,17 @@ struct MFlashKvFile {
             }
         }
 
-        if (!is_write && first_err == 0)
-            std::memcpy(caller_buf, aligned_buf, total_bytes);
+        if (!is_write && first_err == 0) {
+            if (already_sorted && uniq == count) {
+                std::memcpy(caller_buf, aligned_buf, total_bytes);
+            } else {
+                for (uint32_t i = 0; i < count; ++i) {
+                    std::memcpy(caller_buf + size_t(ch.order[i].orig_idx) * kPageBytes,
+                                aligned_buf + size_t(ch.unique_pos[i]) * kPageBytes,
+                                kPageBytes);
+                }
+            }
+        }
 
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
         if (is_write) {
@@ -309,8 +393,9 @@ struct MFlashKvFile {
                 async_q.pop_front();
             }
             {
-                std::lock_guard<std::mutex> io_lk(io_mu);
-                run_overlapped_locked(true, job.block_ids.data(), job.aligned_buf,
+                std::lock_guard<std::mutex> io_lk(w_ch.mu);
+                run_overlapped_locked(w_ch, w_handle, w_iocp, w_skip_on_success, true,
+                                      job.block_ids.data(), job.aligned_buf,
                                       static_cast<uint32_t>(job.block_ids.size()));
             }
             {
@@ -355,12 +440,14 @@ struct MFlashKvFile {
         async_cv.notify_all();
         if (worker.joinable())
             worker.join();
-        if (dma_bounce)
-            _aligned_free(dma_bounce);
-        if (iocp)
-            CloseHandle(iocp);
-        if (handle != INVALID_HANDLE_VALUE)
-            CloseHandle(handle);
+        if (r_iocp)
+            CloseHandle(r_iocp);
+        if (r_handle != INVALID_HANDLE_VALUE)
+            CloseHandle(r_handle);
+        if (w_iocp)
+            CloseHandle(w_iocp);
+        if (w_handle != INVALID_HANDLE_VALUE)
+            CloseHandle(w_handle);
     }
 };
 
@@ -380,67 +467,109 @@ MFLASHKV_API MFlashKvFile* mflashkv_file_open(const char* path_utf8,
     if (wpath.empty())
         return nullptr;
 
-    DWORD access = GENERIC_READ | (writable ? GENERIC_WRITE : 0);
-    DWORD share = FILE_SHARE_READ | (writable ? FILE_SHARE_WRITE : 0);
-    DWORD disp = create_file ? OPEN_ALWAYS : OPEN_EXISTING;
     DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
     if (no_buffering)
         flags |= FILE_FLAG_NO_BUFFERING;
 
-    HANDLE h = CreateFileW(wpath.c_str(), access, share, nullptr, disp, flags, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return nullptr;
+    HANDLE wh = INVALID_HANDLE_VALUE;
+    if (writable) {
+        DWORD w_access = GENERIC_READ | GENERIC_WRITE;
+        DWORD w_share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        DWORD w_disp = create_file ? OPEN_ALWAYS : OPEN_EXISTING;
+        wh = CreateFileW(wpath.c_str(), w_access, w_share, nullptr, w_disp, flags, nullptr);
+        if (wh == INVALID_HANDLE_VALUE)
+            return nullptr;
+    }
 
     if (create_file && writable) {
-        // Mark NTFS sparse so a 10-11 GB 1M-context KV backing file opens instantaneously and uses
-        // zero disk space for uncommitted tokens, allocating 4 KiB clusters on demand as prefill writes!
+        // Mark NTFS sparse using a valid OVERLAPPED + event on the overlapped handle so a 10-11 GB
+        // 1M-context KV backing file opens instantaneously and allocates 4 KiB clusters on demand!
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
         DWORD bytes_ret = 0;
-        DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+        BOOL sp_ok = DeviceIoControl(wh, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes_ret, ev ? &ov : nullptr);
+        if (!sp_ok && ev && GetLastError() == ERROR_IO_PENDING) {
+            sp_ok = GetOverlappedResult(wh, &ov, &bytes_ret, TRUE);
+        }
+        DWORD sp_gle = sp_ok ? 0 : GetLastError();
+        if (ev)
+            CloseHandle(ev);
+        if (!sp_ok) {
+            std::fprintf(stderr, "MFlashKV FSCTL_SET_SPARSE failed: gle=%lu\n",
+                         static_cast<unsigned long>(sp_gle));
+            CloseHandle(wh);
+            return nullptr;
+        }
         if (num_blocks > 0) {
             LARGE_INTEGER target_size{};
             target_size.QuadPart = static_cast<LONGLONG>(num_blocks * uint64_t(kPageBytes));
             LARGE_INTEGER cur_size{};
-            if (!GetFileSizeEx(h, &cur_size) || cur_size.QuadPart < target_size.QuadPart) {
-                if (!SetFilePointerEx(h, target_size, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
-                    CloseHandle(h);
+            if (!GetFileSizeEx(wh, &cur_size) || cur_size.QuadPart < target_size.QuadPart) {
+                if (!SetFilePointerEx(wh, target_size, nullptr, FILE_BEGIN) || !SetEndOfFile(wh)) {
+                    CloseHandle(wh);
                     return nullptr;
                 }
             }
         }
     }
 
+    // Separate read-only handle so decode reads never contend with async writes on the same kernel file object/mutex.
+    HANDLE rh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_EXISTING, flags, nullptr);
+    if (rh == INVALID_HANDLE_VALUE) {
+        if (wh != INVALID_HANDLE_VALUE)
+            CloseHandle(wh);
+        return nullptr;
+    }
+
     LARGE_INTEGER fsize{};
-    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart <= 0) {
-        CloseHandle(h);
+    if (!GetFileSizeEx(rh, &fsize) || fsize.QuadPart <= 0) {
+        CloseHandle(rh);
+        if (wh != INVALID_HANDLE_VALUE)
+            CloseHandle(wh);
         return nullptr;
     }
     const uint64_t actual_blocks = static_cast<uint64_t>(fsize.QuadPart) / kPageBytes;
     if (actual_blocks == 0) {
-        CloseHandle(h);
+        CloseHandle(rh);
+        if (wh != INVALID_HANDLE_VALUE)
+            CloseHandle(wh);
         return nullptr;
     }
 
     auto* f = new (std::nothrow) MFlashKvFile();
     if (!f) {
-        CloseHandle(h);
+        CloseHandle(rh);
+        if (wh != INVALID_HANDLE_VALUE)
+            CloseHandle(wh);
         return nullptr;
     }
-    f->handle = h;
+    f->r_handle = rh;
+    f->w_handle = wh;
     f->num_blocks = (num_blocks > 0 && num_blocks < actual_blocks) ? num_blocks : actual_blocks;
     f->queue_depth = std::max<uint32_t>(2, std::min<uint32_t>(queue_depth ? queue_depth : 256, 2048));
     f->writable = writable != 0;
     f->no_buffering = no_buffering != 0;
 
-    // Concurrency = 0 (auto/all cores) so multiple host threads (prefill main, async writer,
-    // and decode mailbox worker) can all dequeue IOCP completions without Windows throttling!
-    f->iocp = CreateIoCompletionPort(h, nullptr, 0, 0);
-    if (!f->iocp) {
+    f->r_iocp = CreateIoCompletionPort(rh, nullptr, 0, 0);
+    if (!f->r_iocp) {
         delete f;
         return nullptr;
     }
-    f->skip_on_success = SetFileCompletionNotificationModes(
-        h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
-    f->worker = std::thread([f] { f->worker_loop(); });
+    f->r_skip_on_success = SetFileCompletionNotificationModes(
+        rh, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
+
+    if (f->writable) {
+        f->w_iocp = CreateIoCompletionPort(wh, nullptr, 0, 0);
+        if (!f->w_iocp) {
+            delete f;
+            return nullptr;
+        }
+        f->w_skip_on_success = SetFileCompletionNotificationModes(
+            wh, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
+        f->worker = std::thread([f] { f->worker_loop(); });
+    }
     return f;
 }
 
@@ -455,9 +584,9 @@ MFLASHKV_API int mflashkv_file_read_blocks(MFlashKvFile* file,
     if (!file || (!block_ids && count > 0) || (!aligned_dst && count > 0))
         return -EINVAL;
     file->drain_if_conflicting(block_ids, count);
-    std::lock_guard<std::mutex> lk(file->io_mu);
-    // Note: run_overlapped_locked uses lpOverlapped to recover IoOpSlot! (Patched below.)
-    return file->run_overlapped_locked(false, block_ids, aligned_dst, count);
+    std::lock_guard<std::mutex> lk(file->r_ch.mu);
+    return file->run_overlapped_locked(file->r_ch, file->r_handle, file->r_iocp,
+                                       file->r_skip_on_success, false, block_ids, aligned_dst, count);
 }
 
 MFLASHKV_API int mflashkv_file_write_blocks(MFlashKvFile* file,
@@ -467,8 +596,10 @@ MFLASHKV_API int mflashkv_file_write_blocks(MFlashKvFile* file,
     if (!file || (!block_ids && count > 0) || (!aligned_src && count > 0))
         return -EINVAL;
     file->drain_async();
-    std::lock_guard<std::mutex> lk(file->io_mu);
-    return file->run_overlapped_locked(true, block_ids, const_cast<uint8_t*>(aligned_src), count);
+    std::lock_guard<std::mutex> lk(file->w_ch.mu);
+    return file->run_overlapped_locked(file->w_ch, file->w_handle, file->w_iocp,
+                                       file->w_skip_on_success, true, block_ids,
+                                       const_cast<uint8_t*>(aligned_src), count);
 }
 
 MFLASHKV_API int mflashkv_file_write_blocks_async(MFlashKvFile* file,

@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use libloading::Library;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const PAGE_BYTES: usize = 4096;
@@ -28,6 +28,44 @@ pub fn enabled() -> bool {
     CLI_ENABLED.load(Ordering::Relaxed)
         || std::env::var("STRATA_MFLASHKV").is_ok_and(|v| !v.is_empty() && v != "0")
 }
+
+/// True when NVMe miss reads overlap behind QKV projections, norm and RoPE (`STRATA_MFLASHKV_OVERLAP`, default 1).
+pub fn overlap_enabled() -> bool {
+    std::env::var("STRATA_MFLASHKV_OVERLAP")
+        .ok()
+        .is_none_or(|v| v.is_empty() || v != "0")
+}
+
+/// True when compressed int4 QSA index pool is active (72 B/block, 1.83x smaller than Q8; default on with MFlashKV, `STRATA_QSA_Q4=0` disables).
+pub fn qsa_q4_enabled() -> bool {
+    if let Ok(v) = std::env::var("STRATA_QSA_Q4") {
+        return !v.is_empty() && v != "0";
+    }
+    enabled()
+}
+
+/// True when multi-CTA parallel exact `qsa_select` is enabled (`STRATA_QSA_FAST_SELECT`, default on dynamically for `pos >= 131,072`).
+pub fn qsa_fast_select_enabled() -> bool {
+    std::env::var("STRATA_QSA_FAST_SELECT").ok().is_none_or(|v| v.is_empty() || v != "0")
+}
+
+/// Bounded Host-RAM L2 clean-page LRU cache size in MiB (`STRATA_MFLASHKV_RAM_MB`, default 1024 MiB, 0 disables).
+pub fn ram_cache_mb() -> usize {
+    std::env::var("STRATA_MFLASHKV_RAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024)
+}
+
+/// True when MTP Layer 40 uses a compact resident 2048-token ring KV window instead of MFlashKV/1M QSA pool.
+pub fn mtp_local_qsa_enabled(ctx: usize) -> bool {
+    if ctx <= 16384 {
+        return false;
+    }
+    std::env::var("STRATA_MTP_LOCAL_QSA").ok().is_none_or(|v| v.is_empty() || v != "0")
+}
+
+pub const MTP_LOCAL_CAP: usize = 2048;
 
 /// True when compressed int8 QSA index pool is active (auto-enabled with MFlashKV or `STRATA_QSA_Q8=1`).
 pub fn qsa_q8_enabled() -> bool {
@@ -186,11 +224,238 @@ fn load_dll() -> anyhow::Result<&'static DllApi> {
     }
 }
 
+const L2_WAYS: usize = 4;
+
+/// Strictly bounded 4-way set-associative Host-RAM L2 clean-page LRU cache over the NVMe sparse backing file.
+/// Every page written to NVMe is mirrored here coherently; decode misses hitting L2 avoid Kingston NV2 QLC I/O completely.
+struct RamL2Cache {
+    n_sets: usize,
+    set_bits: u32,
+    set_mask: usize,
+    tags: Vec<u64>,
+    age: Vec<u32>,
+    tick: u32,
+    data: Vec<u8>,
+    miss_buf: *mut u8,
+    miss_layout: std::alloc::Layout,
+    miss_ids: Vec<u64>,
+    miss_pos: Vec<usize>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+unsafe impl Send for RamL2Cache {}
+
+impl Drop for RamL2Cache {
+    fn drop(&mut self) {
+        if !self.miss_buf.is_null() {
+            unsafe { std::alloc::dealloc(self.miss_buf, self.miss_layout) };
+            self.miss_buf = std::ptr::null_mut();
+        }
+    }
+}
+
+impl RamL2Cache {
+    fn new(ram_mb: usize, total_pages: u64) -> Option<Self> {
+        if ram_mb == 0 || total_pages == 0 {
+            return None;
+        }
+        let want_pages = ((ram_mb.saturating_mul(1024 * 1024)) / PAGE_BYTES).min(total_pages.max(L2_WAYS as u64) as usize);
+        let want_sets = (want_pages / L2_WAYS).max(1);
+        let n_sets = if want_sets.is_power_of_two() {
+            want_sets
+        } else {
+            want_sets.next_power_of_two() >> 1
+        }
+        .max(1);
+        let cap_pages = n_sets * L2_WAYS;
+        let set_bits = n_sets.trailing_zeros();
+        let miss_bytes = MAX_STAGE_PAGES * PAGE_BYTES;
+        let miss_layout = std::alloc::Layout::from_size_align(miss_bytes, PAGE_BYTES).ok()?;
+        let miss_buf = unsafe { std::alloc::alloc(miss_layout) };
+        if miss_buf.is_null() {
+            return None;
+        }
+        Some(Self {
+            n_sets,
+            set_bits,
+            set_mask: n_sets - 1,
+            tags: vec![u64::MAX; cap_pages],
+            age: vec![0; cap_pages],
+            tick: 1,
+            data: vec![0u8; cap_pages * PAGE_BYTES],
+            miss_buf,
+            miss_layout,
+            miss_ids: Vec::with_capacity(256),
+            miss_pos: Vec::with_capacity(256),
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    #[inline]
+    fn cap_pages(&self) -> usize {
+        self.n_sets * L2_WAYS
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u32 {
+        let t = self.tick.wrapping_add(1);
+        if t == 0 {
+            for a in &mut self.age {
+                *a >>= 1;
+            }
+            self.tick = u32::MAX / 2 + 1;
+        } else {
+            self.tick = t;
+        }
+        self.tick
+    }
+
+    #[inline]
+    fn set_of(&self, pid: u64) -> usize {
+        if self.set_bits == 0 {
+            return 0;
+        }
+        ((pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - self.set_bits)) as usize & self.set_mask
+    }
+
+    fn put_pages(&mut self, page_ids: &[u64], src: *const u8) {
+        let dst_base = self.data.as_mut_ptr();
+        for (i, &pid) in page_ids.iter().enumerate() {
+            if pid == u64::MAX {
+                continue;
+            }
+            let base = self.set_of(pid) * L2_WAYS;
+            let mut target = base;
+            let mut min_age = u32::MAX;
+            for w in 0..L2_WAYS {
+                let s = base + w;
+                let tg = self.tags[s];
+                if tg == pid {
+                    target = s;
+                    break;
+                }
+                if tg == u64::MAX {
+                    target = s;
+                    // Keep checking remaining ways in case `pid` already exists later in the set.
+                    for w2 in (w + 1)..L2_WAYS {
+                        let s2 = base + w2;
+                        if self.tags[s2] == pid {
+                            target = s2;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if self.age[s] < min_age {
+                    min_age = self.age[s];
+                    target = s;
+                }
+            }
+            let tk = self.next_tick();
+            self.tags[target] = pid;
+            self.age[target] = tk;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(i * PAGE_BYTES),
+                    dst_base.add(target * PAGE_BYTES),
+                    PAGE_BYTES,
+                );
+            }
+        }
+    }
+
+    /// Coherently updates pages that are already resident in L2 without inserting/evicting on cold prefill writes.
+    fn update_existing(&mut self, page_ids: &[u64], src: *const u8) {
+        let dst_base = self.data.as_mut_ptr();
+        for (i, &pid) in page_ids.iter().enumerate() {
+            if pid == u64::MAX {
+                continue;
+            }
+            let base = self.set_of(pid) * L2_WAYS;
+            for w in 0..L2_WAYS {
+                let s = base + w;
+                if self.tags[s] == pid {
+                    let tk = self.next_tick();
+                    self.age[s] = tk;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(i * PAGE_BYTES),
+                            dst_base.add(s * PAGE_BYTES),
+                            PAGE_BYTES,
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn read_into(&mut self, page_ids: &[u64], aligned_dst: *mut u8) -> (usize, usize) {
+        self.miss_ids.clear();
+        self.miss_pos.clear();
+        let mut hits = 0usize;
+        let src_base = self.data.as_ptr();
+        for (i, &pid) in page_ids.iter().enumerate() {
+            let base = self.set_of(pid) * L2_WAYS;
+            let mut hit_slot = usize::MAX;
+            for w in 0..L2_WAYS {
+                let s = base + w;
+                if self.tags[s] == pid {
+                    hit_slot = s;
+                    break;
+                }
+            }
+            if hit_slot != usize::MAX {
+                let tk = self.next_tick();
+                self.age[hit_slot] = tk;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_base.add(hit_slot * PAGE_BYTES),
+                        aligned_dst.add(i * PAGE_BYTES),
+                        PAGE_BYTES,
+                    );
+                }
+                hits += 1;
+            } else {
+                self.miss_ids.push(pid);
+                self.miss_pos.push(i);
+            }
+        }
+        let misses = self.miss_ids.len();
+        self.hits += hits as u64;
+        self.misses += misses as u64;
+        (hits, misses)
+    }
+
+    fn clear(&mut self) {
+        self.tags.fill(u64::MAX);
+        self.age.fill(0);
+        self.tick = 1;
+    }
+
+    fn invalidate_range(&mut self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        for (tg, ag) in self.tags.iter_mut().zip(self.age.iter_mut()) {
+            if *tg >= lo && *tg < hi {
+                *tg = u64::MAX;
+                *ag = 0;
+            }
+        }
+    }
+}
+
 pub struct SsdStore {
     api: &'static DllApi,
     handle: *mut MFlashKvFileOpaque,
     pub path: PathBuf,
     pub total_pages: u64,
+    /// Sticky non-zero I/O error code so decode/flush fail closed instead of silently returning corrupt KV.
+    last_error: AtomicI32,
+    ram_cache: Option<Mutex<RamL2Cache>>,
 }
 
 unsafe impl Send for SsdStore {}
@@ -215,12 +480,41 @@ impl SsdStore {
             total_pages,
             (total_pages as f64 * PAGE_BYTES as f64) / (1024.0 * 1024.0 * 1024.0)
         );
+        let ram_mb = ram_cache_mb();
+        let ram_cache = RamL2Cache::new(ram_mb, total_pages).map(|c| {
+            crate::say!(
+                "MFlashKV RAM L2 cache: {} pages ({:.0} MiB, {}-way LRU, STRATA_MFLASHKV_RAM_MB={ram_mb})",
+                c.cap_pages(),
+                (c.cap_pages() * PAGE_BYTES) as f64 / 1048576.0,
+                L2_WAYS
+            );
+            Mutex::new(c)
+        });
         Ok(Self {
             api,
             handle,
             path: path.to_path_buf(),
             total_pages,
+            last_error: AtomicI32::new(0),
+            ram_cache,
         })
+    }
+
+    #[inline]
+    pub fn record_error(&self, rc: i32) {
+        if rc != 0 {
+            let _ = self.last_error.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    #[inline]
+    pub fn last_error(&self) -> i32 {
+        self.last_error.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn take_error(&self) -> i32 {
+        self.last_error.swap(0, Ordering::AcqRel)
     }
 
     #[inline]
@@ -228,7 +522,62 @@ impl SsdStore {
         if page_ids.is_empty() {
             return 0;
         }
-        unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) }
+        let Some(rc_m) = &self.ram_cache else {
+            let rc = unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) };
+            if rc != 0 { self.record_error(rc); }
+            return rc;
+        };
+        let mut cache = rc_m.lock().unwrap();
+        let (hits, misses) = cache.read_into(page_ids, aligned_dst);
+        if crate::fastly_prof::enabled() && crate::fastly_prof::IN_DECODE.load(Ordering::Relaxed) {
+            crate::fastly_prof::MFKV_L2_HITS.fetch_add(hits as u64, Ordering::Relaxed);
+            crate::fastly_prof::MFKV_L2_MISSES.fetch_add(misses as u64, Ordering::Relaxed);
+        }
+        if misses == 0 {
+            return 0;
+        }
+        if misses == page_ids.len() {
+            let rc = unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) };
+            if rc != 0 {
+                self.record_error(rc);
+                return rc;
+            }
+            cache.put_pages(page_ids, aligned_dst);
+            return 0;
+        }
+        // Partial hit: fetch only missed pages into the 4 KiB-aligned scratch buffer and scatter into `aligned_dst`.
+        let mut off = 0usize;
+        while off < misses {
+            let n = (misses - off).min(MAX_STAGE_PAGES);
+            let miss_buf = cache.miss_buf;
+            let rc = unsafe {
+                (self.api.read_blocks)(
+                    self.handle,
+                    cache.miss_ids[off..off + n].as_ptr(),
+                    miss_buf,
+                    n as u32,
+                )
+            };
+            if rc != 0 {
+                self.record_error(rc);
+                return rc;
+            }
+            for k in 0..n {
+                let dst_i = cache.miss_pos[off + k];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        miss_buf.add(k * PAGE_BYTES),
+                        aligned_dst.add(dst_i * PAGE_BYTES),
+                        PAGE_BYTES,
+                    );
+                }
+            }
+            let ids_tmp = std::mem::take(&mut cache.miss_ids);
+            cache.put_pages(&ids_tmp[off..off + n], miss_buf);
+            cache.miss_ids = ids_tmp;
+            off += n;
+        }
+        0
     }
 
     #[inline]
@@ -236,7 +585,12 @@ impl SsdStore {
         if page_ids.is_empty() {
             return 0;
         }
-        unsafe { (self.api.write_blocks)(self.handle, page_ids.as_ptr(), aligned_src, page_ids.len() as u32) }
+        if let Some(rc_m) = &self.ram_cache {
+            rc_m.lock().unwrap().put_pages(page_ids, aligned_src);
+        }
+        let rc = unsafe { (self.api.write_blocks)(self.handle, page_ids.as_ptr(), aligned_src, page_ids.len() as u32) };
+        if rc != 0 { self.record_error(rc); }
+        rc
     }
 
     #[inline]
@@ -244,7 +598,38 @@ impl SsdStore {
         if page_ids.is_empty() {
             return 0;
         }
-        unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) }
+        if let Some(rc_m) = &self.ram_cache {
+            rc_m.lock().unwrap().put_pages(page_ids, src);
+        }
+        let rc = unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) };
+        if rc != 0 { self.record_error(rc); }
+        rc
+    }
+
+    /// Cold-prefill async write: updates already-cached L2 tags for coherence without thrashing L2 with sequential pages.
+    #[inline]
+    pub fn write_pages_async_no_insert(&self, page_ids: &[u64], src: *const u8) -> i32 {
+        if page_ids.is_empty() {
+            return 0;
+        }
+        if let Some(rc_m) = &self.ram_cache {
+            rc_m.lock().unwrap().update_existing(page_ids, src);
+        }
+        let rc = unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) };
+        if rc != 0 { self.record_error(rc); }
+        rc
+    }
+
+    pub fn clear_ram_cache(&self) {
+        if let Some(rc_m) = &self.ram_cache {
+            rc_m.lock().unwrap().clear();
+        }
+    }
+
+    pub fn invalidate_ram_range(&self, lo: u64, hi: u64) {
+        if let Some(rc_m) = &self.ram_cache {
+            rc_m.lock().unwrap().invalidate_range(lo, hi);
+        }
     }
 
     pub fn drain_writes(&self) {
@@ -296,6 +681,9 @@ pub struct LayerPlanner {
     pending_flush: Vec<(u32, i32)>,
     /// Blocks that have been written to SSD at least once (so reading back recovers valid KV).
     on_ssd: Vec<u8>,
+    /// Reusable scratch buffers for zero-allocation decode planning.
+    scratch_miss: Vec<(usize, i32)>,
+    scratch_pages: Vec<u64>,
 
     pub hits: u64,
     pub misses: u64,
@@ -336,6 +724,8 @@ impl LayerPlanner {
             dirty_slot: vec![false; pool_blocks],
             pending_flush: Vec::with_capacity(64),
             on_ssd: vec![0; n_logical.div_ceil(8)],
+            scratch_miss: Vec::with_capacity(256),
+            scratch_pages: Vec::with_capacity(512),
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -539,6 +929,10 @@ impl LayerPlanner {
         out
     }
 
+    pub fn dirty_count(&self) -> usize {
+        self.pending_flush.len()
+    }
+
     pub fn has_dirty(&self) -> bool {
         !self.pending_flush.is_empty()
     }
@@ -606,6 +1000,8 @@ unsafe impl Sync for DecodeCbCtx {}
 
 /// Runs on the host thread inside `cuLaunchHostFunc` during decode (NO CUDA API CALLS!).
 pub unsafe extern "C" fn decode_plan_callback(user: *mut std::ffi::c_void) {
+    let prof = crate::fastly_prof::enabled() && crate::fastly_prof::IN_DECODE.load(Ordering::Relaxed);
+    let t_cb0 = prof.then(std::time::Instant::now);
     let ctx = unsafe { &*(user as *const DecodeCbCtx) };
     let mut lp = ctx.layer.lock().unwrap();
     lp.begin_step();
@@ -620,8 +1016,9 @@ pub unsafe extern "C" fn decode_plan_callback(user: *mut std::ffi::c_void) {
     let pos0 = step_in[0].max(0) as usize;
     let pages_per_blk = lp.pages_per_blk;
 
-    // Collect (ssd_page_id, dst_slot) for blocks that must be read from NVMe SSD.
-    let mut miss_blocks: Vec<(usize, i32)> = Vec::with_capacity(64);
+    // Collect (ssd_page_id, dst_slot) for blocks that must be read from NVMe SSD (zero-alloc reuse).
+    let mut miss_blocks = std::mem::take(&mut lp.scratch_miss);
+    miss_blocks.clear();
 
     // 1. Map and pin write slots for the `nt` new tokens at `pos0 .. pos0 + nt`.
     for t in 0..ctx.nt {
@@ -699,15 +1096,18 @@ pub unsafe extern "C" fn decode_plan_callback(user: *mut std::ffi::c_void) {
     let max_miss_blks = MAX_STAGE_PAGES / pages_per_blk as usize;
     if miss_blocks.len() > max_miss_blks {
         eprintln!(
-            "MFlashKV WARNING: decode miss_blocks {} exceeded stage cap {} on layer {}; clamping",
+            "MFlashKV ERROR: decode miss_blocks {} exceeded stage cap {} on layer {}",
             miss_blocks.len(),
             max_miss_blks,
             lp.model_layer
         );
+        ctx.ssd.record_error(-105); // ENOBUFS: fail closed
     }
     let n_miss = miss_blocks.len().min(max_miss_blks);
+    let t_read0 = prof.then(std::time::Instant::now);
+    let mut page_ids = std::mem::take(&mut lp.scratch_pages);
+    page_ids.clear();
     if n_miss > 0 {
-        let mut page_ids = Vec::with_capacity(n_miss * pages_per_blk as usize);
         for (i, &(b, slot)) in miss_blocks[..n_miss].iter().enumerate() {
             miss_slots[i] = slot;
             for part in 0..pages_per_blk {
@@ -717,13 +1117,23 @@ pub unsafe extern "C" fn decode_plan_callback(user: *mut std::ffi::c_void) {
         let rc = ctx.ssd.read_pages(&page_ids, pages_h);
         if rc != 0 {
             eprintln!(
-                "MFlashKV WARNING: decode read_pages failed rc={rc} on layer {} ({n_miss} blocks)",
+                "MFlashKV ERROR: decode read_pages failed rc={rc} on layer {} ({n_miss} blocks)",
                 lp.model_layer
             );
+            ctx.ssd.record_error(rc);
         }
         lp.ssd_reads += n_miss as u64;
     }
-    ctrl[0] = n_miss as i32;
+    lp.scratch_miss = miss_blocks;
+    lp.scratch_pages = page_ids;
+    if let (Some(t_cb0), Some(t_read0)) = (t_cb0, t_read0) {
+        let t_end = std::time::Instant::now();
+        crate::fastly_prof::MFKV_CB_CALLS.fetch_add(1, Ordering::Relaxed);
+        crate::fastly_prof::MFKV_LRU_NS.fetch_add(t_read0.duration_since(t_cb0).as_nanos() as u64, Ordering::Relaxed);
+        crate::fastly_prof::MFKV_READ_NS.fetch_add(t_end.duration_since(t_read0).as_nanos() as u64, Ordering::Relaxed);
+        crate::fastly_prof::MFKV_MISS_BLKS.fetch_add(n_miss as u64, Ordering::Relaxed);
+    }
+    ctrl[0] = if ctx.ssd.last_error() != 0 { 0 } else { n_miss as i32 };
 }
 
 /// Dedicated mailbox worker thread: spins briefly for ~2 us decode wakeup, then naps when idle.
@@ -891,6 +1301,7 @@ impl MFlashKvManager {
 
     pub fn reset(&self) {
         self.ssd.drain_writes();
+        self.ssd.clear_ram_cache();
         for l in &self.layers {
             l.lock().unwrap().reset();
         }
@@ -898,9 +1309,26 @@ impl MFlashKvManager {
 
     pub fn truncate_after(&self, keep_pos: usize) {
         self.ssd.drain_writes();
+        let keep_blk = keep_pos.div_ceil(QSA_BLK_TOKS);
         for l in &self.layers {
-            l.lock().unwrap().truncate_after(keep_pos);
+            let mut lp = l.lock().unwrap();
+            let lo = lp.ssd_base_page + (keep_blk as u64) * lp.pages_per_blk;
+            let hi = lp.ssd_base_page + (lp.n_logical as u64) * lp.pages_per_blk;
+            self.ssd.invalidate_ram_range(lo, hi);
+            lp.truncate_after(keep_pos);
         }
+    }
+
+    pub fn check_error(&self) -> anyhow::Result<()> {
+        let rc = self.ssd.last_error();
+        if rc != 0 {
+            bail!("MFlashKV I/O error rc={rc} (fail-closed abort)");
+        }
+        let st = self.ssd.stats();
+        if st.errors != 0 {
+            bail!("MFlashKV NVMe backend reported {} error(s) (fail-closed abort)", st.errors);
+        }
+        Ok(())
     }
 
     pub fn summary_stats(&self) -> (u64, u64, u64, u64, MFlashKvStats) {
@@ -916,5 +1344,102 @@ impl MFlashKvManager {
             writes += lp.ssd_writes;
         }
         (hits, misses, evicts, writes, self.ssd.stats())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page_bytes(seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; PAGE_BYTES];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = seed.wrapping_mul(31).wrapping_add(i as u64 * 17) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn ram_l2_cache_hits_evicts_coheres_and_invalidates() {
+        // 1 set x 4 ways = 4 pages total to deterministically test 4-way LRU eviction.
+        let mut c = RamL2Cache::new(0, 4);
+        assert!(c.is_none());
+        let mut cache = RamL2Cache {
+            n_sets: 1,
+            set_bits: 0,
+            set_mask: 0,
+            tags: vec![u64::MAX; L2_WAYS],
+            age: vec![0; L2_WAYS],
+            tick: 1,
+            data: vec![0u8; L2_WAYS * PAGE_BYTES],
+            miss_buf: std::ptr::null_mut(),
+            miss_layout: std::alloc::Layout::from_size_align(PAGE_BYTES, PAGE_BYTES).unwrap(),
+            miss_ids: Vec::new(),
+            miss_pos: Vec::new(),
+            hits: 0,
+            misses: 0,
+        };
+        let p0 = page_bytes(1);
+        let p1 = page_bytes(2);
+        let p2 = page_bytes(3);
+        let p3 = page_bytes(4);
+        let p4 = page_bytes(5);
+        let p1_v2 = page_bytes(99);
+        cache.put_pages(&[10, 11, 12, 13], [&p0[..], &p1[..], &p2[..], &p3[..]].concat().as_ptr());
+
+        // Hit pages 10 and 11 (makes 12 the LRU victim).
+        let mut dst = vec![0u8; 2 * PAGE_BYTES];
+        let (h, m) = cache.read_into(&[10, 11], dst.as_mut_ptr());
+        assert_eq!((h, m), (2, 0));
+        assert_eq!(&dst[..PAGE_BYTES], &p0[..]);
+        assert_eq!(&dst[PAGE_BYTES..], &p1[..]);
+
+        // In-place overwrite coherence for page 11.
+        cache.put_pages(&[11], p1_v2.as_ptr());
+        let (h, m) = cache.read_into(&[11], dst.as_mut_ptr());
+        assert_eq!((h, m), (1, 0));
+        assert_eq!(&dst[..PAGE_BYTES], &p1_v2[..]);
+
+        // update_existing refreshes resident page 10 without inserting/evicting uncached page 99.
+        cache.update_existing(&[10, 99], [&p1_v2[..], &p4[..]].concat().as_ptr());
+        let mut check_upd = vec![0u8; 2 * PAGE_BYTES];
+        let (h, m) = cache.read_into(&[10, 99], check_upd.as_mut_ptr());
+        assert_eq!((h, m), (1, 1));
+        assert_eq!(cache.miss_ids, vec![99]);
+        assert_eq!(&check_upd[..PAGE_BYTES], &p1_v2[..]);
+        cache.update_existing(&[10], p0.as_ptr());
+
+        // Inserting page 14 evicts LRU page 12 (not 10, 11, or 13? Actually 13 was inserted before 10/11 were read, so 12 is oldest).
+        cache.put_pages(&[14], p4.as_ptr());
+        let mut check = vec![0u8; 2 * PAGE_BYTES];
+        let (h, m) = cache.read_into(&[12, 14], check.as_mut_ptr());
+        assert_eq!((h, m), (1, 1));
+        assert_eq!(cache.miss_ids, vec![12]);
+        assert_eq!(cache.miss_pos, vec![0]);
+        assert_eq!(&check[PAGE_BYTES..], &p4[..]);
+
+        // Range invalidation clears only matching tags.
+        cache.invalidate_range(13, 15);
+        let (h, m) = cache.read_into(&[10, 11, 13, 14], vec![0u8; 4 * PAGE_BYTES].as_mut_ptr());
+        assert_eq!((h, m), (2, 2));
+        assert_eq!(cache.miss_ids, vec![13, 14]);
+
+        // Full clear removes everything.
+        cache.clear();
+        let (h, m) = cache.read_into(&[10, 11], dst.as_mut_ptr());
+        assert_eq!((h, m), (0, 2));
+
+        // 4 KiB-aligned destination exercises the AVX-512/AVX2 non-temporal streaming store path.
+        let layout = std::alloc::Layout::from_size_align(2 * PAGE_BYTES, PAGE_BYTES).unwrap();
+        let aligned = unsafe { std::alloc::alloc(layout) };
+        assert!(!aligned.is_null());
+        cache.put_pages(&[20, 21], [&p0[..], &p1_v2[..]].concat().as_ptr());
+        let (h, m) = cache.read_into(&[20, 21], aligned);
+        assert_eq!((h, m), (2, 0));
+        let got = unsafe { std::slice::from_raw_parts(aligned, 2 * PAGE_BYTES) };
+        assert_eq!(&got[..PAGE_BYTES], &p0[..]);
+        assert_eq!(&got[PAGE_BYTES..], &p1_v2[..]);
+        unsafe { std::alloc::dealloc(aligned, layout) };
+        let _ = c.take();
     }
 }

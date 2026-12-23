@@ -236,6 +236,8 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Maximum bytes in a single expert VRAM pool (CUDA supports one unified pool for global hot-expert sharing).
+    fn max_expert_pool_bytes(&self) -> usize { 2048 << 20 }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a MoE combine gave up waiting for the CPU worker since the last call (checked after a wait). Its layer
@@ -627,6 +629,24 @@ pub trait Backend: Send {
     fn qsa_select_q8(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA q8 not implemented", self.name())
     }
+    fn qsa_pool_q4(&self, _ik: u64, _ring: u64, _pool: u64, _w: u64, _step: u64, _t: usize, _n_rot: usize, _base: f32, _eps: f32, _nbs: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA q4 not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_q4(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA q4 not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_fast(&self, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _ghist: u64, _lo_thr: u64, _cand_cnt: u64, _fallback: u64, _cand_id: u64, _cand_u: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: qsa_select_fast not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_q4_fast(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _ghist: u64, _lo_thr: u64, _cand_cnt: u64, _fallback: u64, _cand_id: u64, _cand_u: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: qsa_select_q4_fast not implemented", self.name())
+    }
+    fn qsa_ring_sel(&self, _step: u64, _sel: u64, _nt: usize, _sst: usize, _cap: usize, _wpos: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: qsa_ring_sel not implemented", self.name())
+    }
     /// Allocate 4 KiB-aligned GPU-mapped pinned host memory returning `(Buf_with_dev_ptr, host_ptr)`. No UVA needed.
     fn alloc_mapped_pinned(&self, _bytes: usize) -> anyhow::Result<(Buf, *mut u8)> {
         anyhow::bail!("{}: mapped pinned host memory not implemented", self.name())
@@ -636,8 +656,15 @@ pub trait Backend: Send {
         anyhow::bail!("{}: kv_store_paged not implemented", self.name())
     }
     /// MFlashKV decode mailbox post+wait (zero WDDM stall, CUDA-Graph safe), VRAM scatter/gather, and paged prefill.
-    fn mflashkv_post_and_wait(&self, _step: u64, _sel: u64, _d_step_in: u64, _d_sel_in: u64, _nt: usize, _sst: usize, _mb: u64, _seq: u64, _cb_ctx_ptr: usize) -> anyhow::Result<()> {
+    fn mflashkv_post_req(&self, _step: u64, _sel: u64, _d_step_in: u64, _d_sel_in: u64, _nt: usize, _sst: usize, _mb: u64, _seq: u64, _cb_ctx_ptr: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MFlashKV not implemented", self.name())
+    }
+    fn mflashkv_wait(&self, _mb: u64, _seq: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MFlashKV not implemented", self.name())
+    }
+    fn mflashkv_post_and_wait(&self, step: u64, sel: u64, d_step_in: u64, d_sel_in: u64, nt: usize, sst: usize, mb: u64, seq: u64, cb_ctx_ptr: usize) -> anyhow::Result<()> {
+        self.mflashkv_post_req(step, sel, d_step_in, d_sel_in, nt, sst, mb, seq, cb_ctx_ptr)?;
+        self.mflashkv_wait(mb, seq)
     }
     fn mflashkv_scatter_kv(&self, _d_ctrl: u64, _d_miss_slots: u64, _d_miss_pages: u64, _kc: u64, _vc: u64, _k_blk_bytes: usize, _v_blk_bytes: usize, _pages_per_blk: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MFlashKV not implemented", self.name())

@@ -330,22 +330,101 @@ impl CpuWorker {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
-fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+#[cfg(windows)]
+fn win_physical_cores() -> Vec<u64> {
+    use std::ffi::c_void;
+    const RELATION_PROCESSOR_CORE: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GroupAffinity { mask: usize, group: u16, reserved: [u16; 3] }
+    #[repr(C)]
+    struct ProcessorRelationship { flags: u8, efficiency_class: u8, reserved: [u8; 20], group_count: u16, group_mask: [GroupAffinity; 1] }
+    #[repr(C)]
+    struct SystemLogicalProcessorInfoEx { relationship: i32, size: u32, info: ProcessorRelationship }
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(rel: i32, buf: *mut c_void, len: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let mut len = 0u32;
+    let ok = unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len as usize];
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr() as *mut c_void, &mut len) } == 0 {
+        return Vec::new();
+    }
+    let mut masks = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= len as usize {
+        let entry = unsafe { &*(buf.as_ptr().add(off) as *const SystemLogicalProcessorInfoEx) };
+        if entry.relationship == RELATION_PROCESSOR_CORE && entry.info.group_count >= 1 && entry.info.group_mask[0].group == 0 {
+            masks.push(entry.info.group_mask[0].mask as u64);
+        }
+        if entry.size == 0 { break; }
+        off += entry.size as usize;
+    }
+    masks
+}
 
+fn n_cores() -> usize {
+    #[cfg(windows)]
+    {
+        return win_physical_cores().len();
+    }
+    #[cfg(not(windows))]
+    {
+        pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count())
+    }
+}
+
+#[cfg(not(windows))]
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
         .trim().split([',', '-']).next()?.parse().ok()
 }
 
-/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
+/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them.
 fn pin_cores(n: usize) -> Option<Vec<usize>> {
-    if !cfg!(target_os = "linux") { return None; }
-    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
-        .filter(|&c| first_sibling(c) == Some(c)).collect();
-    (cores.len() > n).then(|| cores[1..=n].to_vec())
+    #[cfg(windows)]
+    {
+        let masks = win_physical_cores();
+        let cores: Vec<usize> = masks.into_iter().filter(|&m| m != 0).map(|m| m.trailing_zeros() as usize).collect();
+        return (cores.len() > n && n > 0).then(|| cores[1..=n].to_vec());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+            .filter(|&c| first_sibling(c) == Some(c)).collect();
+        return (cores.len() > n).then(|| cores[1..=n].to_vec());
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = n;
+        None
+    }
 }
 
 fn set_affinity(cpus: &[usize]) {
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadAffinityMask(h: isize, mask: usize) -> usize;
+            fn SetThreadPriority(h: isize, prio: i32) -> i32;
+        }
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        let mut mask = 0usize;
+        for &c in cpus {
+            if c < usize::BITS as usize { mask |= 1usize << c; }
+        }
+        if mask != 0 {
+            let th = GetCurrentThread();
+            SetThreadAffinityMask(th, mask);
+            SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
     #[cfg(target_os = "linux")]
     unsafe {
         unsafe extern "C" { fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32; }
@@ -353,7 +432,7 @@ fn set_affinity(cpus: &[usize]) {
         for &c in cpus { if c < 1024 { set[c / 64] |= 1 << (c % 64); } }
         sched_setaffinity(0, 128, set.as_ptr());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = cpus;
 }
 
@@ -361,9 +440,20 @@ fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
 
 /// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
 fn pin_host() {
-    let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
-    let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
-    if !cpus.is_empty() { set_affinity(&cpus); }
+    #[cfg(windows)]
+    {
+        if let Some(&mask) = win_physical_cores().first() {
+            let cpus: Vec<usize> = (0..64).filter(|&i| (mask & (1u64 << i)) != 0).collect();
+            if !cpus.is_empty() { set_affinity(&cpus); }
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
+        let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
+        if !cpus.is_empty() { set_affinity(&cpus); }
+    }
 }
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {

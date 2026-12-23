@@ -18,8 +18,9 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 102] = [
+pub(crate) const KERNELS: [&str; 110] = [
     "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "qsa_pool_q8", "qsa_score_q8",
+    "qsa_hist_11", "qsa_hist_thresh", "qsa_compact_cand", "qsa_select_final", "qsa_ring_sel", "qsa_pool_q4", "qsa_score_q4", "qsa_score_q4_dec",
     "kv_store_paged", "kv_store_paged_turbo", "mflashkv_post_req", "mflashkv_scatter_kv", "mflashkv_gather_kv", "attn_prefill_paged_256",
     "loop_entry_prep", "loop_entry_apply", "loop_mixer_norm", "loop_mixer_apply", "loop_cd_hidden",
     "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
@@ -573,9 +574,8 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
     format!("cuda shared memory: opt-in {optin} B per block, {family}: {stat} B static, dynamic max {dynamic}, carveout {carveout}")
 }
 
-/// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
-/// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names).
+/// Required cubin exports. Int8-family availability depends on the device; optional
+/// q8/q8 decode is looked up separately after the fixed registry has been loaded.
 pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
     kernel_names_with(sm80, false)
 }
@@ -1426,6 +1426,14 @@ impl Backend for Gpu {
         r
     }
 
+    fn max_expert_pool_bytes(&self) -> usize {
+        if std::env::var("STRATA_UNIFIED_EXPERT_POOL").ok().is_some_and(|v| !v.is_empty() && v != "0") {
+            usize::MAX
+        } else {
+            2048 << 20
+        }
+    }
+
     fn beside_overlaps(&self) -> bool { true }
 
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -2059,7 +2067,9 @@ impl Backend for Gpu {
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        if sel != 0 || mask != 0 {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        }
         Ok(())
     }
 
@@ -2070,7 +2080,58 @@ impl Backend for Gpu {
 
     fn qsa_select_q8(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score_q8", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        if sel != 0 || mask != 0 {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        }
+        Ok(())
+    }
+
+    fn qsa_pool_q4(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, nbs: usize) -> anyhow::Result<()> {
+        launch!(self, "qsa_pool_q4", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps, nbs as i32);
+        Ok(())
+    }
+
+    fn qsa_select_q4(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+        if rows <= 3 {
+            launch!(self, "qsa_score_q4_dec", cfg((68, 1), 512, 0), q, pool, score, 0u64, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else {
+            launch!(self, "qsa_score_q4", cfg((136, rows.div_ceil(8) as u32), 256, 0), q, pool, score, 0u64, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
+        if sel != 0 || mask != 0 {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_fast(&self, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, ghist: u64, lo_thr: u64, cand_cnt: u64, fallback: u64, cand_id: u64, cand_u: u64) -> anyhow::Result<()> {
+        if rows == 0 { return Ok(()); }
+        unsafe { result::memset_d8_async(ghist, 0, rows * 2048 * 4, self.stream.cu_stream())?; }
+        launch!(self, "qsa_hist_11", cfg((32, rows as u32), 256, 0), score, ghist, step, r0 as i32, nbs as i32, top as i32);
+        launch!(self, "qsa_hist_thresh", cfg((rows as u32, 1), 32, 0), ghist, lo_thr, cand_cnt, fallback, step, r0 as i32, top as i32);
+        launch!(self, "qsa_compact_cand", cfg((64, rows as u32), 256, 0), score, lo_thr, cand_cnt, fallback, cand_id, cand_u, step, r0 as i32, nbs as i32, top as i32);
+        launch!(self, "qsa_select_final", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, cand_cnt, fallback, cand_id, cand_u);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_q4_fast(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, ghist: u64, lo_thr: u64, cand_cnt: u64, fallback: u64, cand_id: u64, cand_u: u64) -> anyhow::Result<()> {
+        if rows == 0 { return Ok(()); }
+        unsafe { result::memset_d8_async(ghist, 0, rows * 2048 * 4, self.stream.cu_stream())?; }
+        if rows <= 3 {
+            launch!(self, "qsa_score_q4_dec", cfg((68, 1), 512, 0), q, pool, score, ghist, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else {
+            launch!(self, "qsa_score_q4", cfg((136, rows.div_ceil(8) as u32), 256, 0), q, pool, score, 0u64, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+            launch!(self, "qsa_hist_11", cfg((32, rows as u32), 256, 0), score, ghist, step, r0 as i32, nbs as i32, top as i32);
+        }
+        launch!(self, "qsa_hist_thresh", cfg((rows as u32, 1), 32, 0), ghist, lo_thr, cand_cnt, fallback, step, r0 as i32, top as i32);
+        launch!(self, "qsa_compact_cand", cfg((64, rows as u32), 256, 0), score, lo_thr, cand_cnt, fallback, cand_id, cand_u, step, r0 as i32, nbs as i32, top as i32);
+        launch!(self, "qsa_select_final", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, cand_cnt, fallback, cand_id, cand_u);
+        Ok(())
+    }
+
+    fn qsa_ring_sel(&self, step: u64, sel: u64, nt: usize, sst: usize, cap: usize, wpos: u64) -> anyhow::Result<()> {
+        launch!(self, "qsa_ring_sel", cfg((1, 1), 256, 0), step, sel, nt as i32, sst as i32, cap as i32, wpos);
         Ok(())
     }
 
@@ -2093,8 +2154,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn mflashkv_post_and_wait(&self, step: u64, sel: u64, d_step_in: u64, d_sel_in: u64, nt: usize, sst: usize, mb: u64, seq: u64, cb_ctx_ptr: usize) -> anyhow::Result<()> {
+    fn mflashkv_post_req(&self, step: u64, sel: u64, d_step_in: u64, d_sel_in: u64, nt: usize, sst: usize, mb: u64, seq: u64, cb_ctx_ptr: usize) -> anyhow::Result<()> {
         launch!(self, "mflashkv_post_req", cfg((1, 1), 256, 0), step, sel, d_step_in, d_sel_in, nt as i32, sst as i32, mb, seq, cb_ctx_ptr as u64);
+        Ok(())
+    }
+
+    fn mflashkv_wait(&self, mb: u64, seq: u64) -> anyhow::Result<()> {
         launch!(self, "ha_wait", cfg((1, 1), 32, 0), mb, seq);
         Ok(())
     }
@@ -2499,28 +2564,174 @@ mod tests {
         assert!(super::int8_gemm_arch((9, 0)));
     }
 
-    /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 469 names today (sm_80), 397 on sm_70.
+    include!("kernel_registry_tests.rs");
+
     #[test]
-    fn kernel_names() {
-        let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 470);
-        assert_eq!(sm70.len(), 398);
-        assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
-            "sm_70 must not load the int8 prefill GEMM: {:?}",
-            sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
-        assert!(sm80.contains(&"gemmi_q4_k".to_string()));
-        assert!(sm80.contains(&"gemmis_q2_k".to_string()));
+    fn qsa_select_fast_bit_exact_on_1m_shape() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use cudarc::driver::PushKernelArg;
+        use crate::backend::Backend;
+        use super::{SYNC_EACH, cfg};
+        let g = super::Gpu::new(0).expect("CUDA GPU/NVRTC init failed");
+        let b: &dyn Backend = &g;
+        let nb = 262_144usize;
+        let top = 512usize;
+        let pos = nb * 4 - 4;
+        let sst = 1 + top * 4 + 4;
+        let mw = (nb + 1).div_ceil(32);
+        let rows = 3usize;
+
+        let score = b.zeros::<f32>(rows * nb)?;
+        let sel_ref = b.zeros::<i32>(rows * sst)?;
+        let sel_fast = b.zeros::<i32>(rows * sst)?;
+        let mask_ref = b.zeros::<u32>(rows * mw)?;
+        let mask_fast = b.zeros::<u32>(rows * mw)?;
+        let step = b.zeros::<i32>(2 * rows)?;
+        let ghist = b.zeros::<u32>(rows * 2048)?;
+        let lo_thr = b.zeros::<u32>(rows)?;
+        let cand_cnt = b.zeros::<i32>(rows)?;
+        let fallback = b.zeros::<i32>(rows)?;
+        let cand_id = b.zeros::<i32>(rows * 8192)?;
+        let cand_u = b.zeros::<u32>(rows * 8192)?;
+
+        b.put(&[pos as i32, 0, (pos + 1) as i32, 0, (pos + 2) as i32, 0], &step, 0)?;
+
+        // Case 0: random non-negative scores (fast path), Case 1: all zeros (fallback), Case 2: exact tie at top boundary.
+        let mut h_score = vec![0.0f32; rows * nb];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            ((x & 0x00FF_FFFF) as f32) / 16_777_216.0 * 10.0
+        };
+        for i in 0..nb { h_score[i] = next_f(); }
+        for i in 0..nb {
+            if i % 800 == 0 && i / 800 < 300 {
+                h_score[2 * nb + i] = 9.0 - (i as f32) * 1e-4;
+            } else if i % 600 == 1 && i / 600 < 400 {
+                h_score[2 * nb + i] = 2.5;
+            }
+        }
+        b.put(&h_score, &score, 0)?;
+
+        // Sel mode
+        launch!(g, "qsa_select", cfg((rows as u32, 1), 1024, 0), score.addr(), sel_ref.addr(), 0u64, step.addr(), 0i32, nb as i32, top as i32, sst as i32, 0i32);
+        b.qsa_select_fast(score.addr(), sel_fast.addr(), 0, step.addr(), 0, rows, nb, top, sst, 0, ghist.addr(), lo_thr.addr(), cand_cnt.addr(), fallback.addr(), cand_id.addr(), cand_u.addr())?;
+        b.sync()?;
+        for r in 0..rows {
+            let a = b.get::<i32>(&sel_ref, r * sst, sst)?;
+            let got = b.get::<i32>(&sel_fast, r * sst, sst)?;
+            let n = a[0] as usize;
+            assert_eq!(a[..=n], got[..=n], "sel mismatch on row {r}");
+        }
+
+        // Mask mode
+        launch!(g, "qsa_select", cfg((rows as u32, 1), 1024, 0), score.addr(), 0u64, mask_ref.addr(), step.addr(), 0i32, nb as i32, top as i32, 0i32, mw as i32);
+        b.qsa_select_fast(score.addr(), 0, mask_fast.addr(), step.addr(), 0, rows, nb, top, 0, mw, ghist.addr(), lo_thr.addr(), cand_cnt.addr(), fallback.addr(), cand_id.addr(), cand_u.addr())?;
+        b.sync()?;
+        for r in 0..rows {
+            let a = b.get::<u32>(&mask_ref, r * mw, mw)?;
+            let got = b.get::<u32>(&mask_fast, r * mw, mw)?;
+            assert_eq!(a, got, "mask mismatch on row {r}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn kernel_names_tu11x_dp4a() {
-        let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 446);
-        assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
-        assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
-            "TU11x dp4a path must not require sm_80 gemmd_* kernels");
+    fn qsa_score_q4_fused_fast_exact_and_timed() -> anyhow::Result<()> {
+        use crate::backend::Backend;
+        let g = super::Gpu::new(0).expect("CUDA GPU/NVRTC init failed");
+        let b: &dyn Backend = &g;
+        let nb = 262_144usize;
+        let top = 512usize;
+        let pos = nb * 4 - 4;
+        let sst = 1 + top * 4 + 4;
+        let rows = 3usize;
+
+        let q = b.zeros::<f32>(rows * 4 * 128)?;
+        let pool = b.zeros::<u8>(nb * 72)?;
+        let score_ref = b.zeros::<f32>(rows * nb)?;
+        let score_fast = b.zeros::<f32>(rows * nb)?;
+        let sel_ref = b.zeros::<i32>(rows * sst)?;
+        let sel_fast = b.zeros::<i32>(rows * sst)?;
+        let step = b.zeros::<i32>(2 * rows)?;
+        let ghist = b.zeros::<u32>(rows * 2048)?;
+        let lo_thr = b.zeros::<u32>(rows)?;
+        let cand_cnt = b.zeros::<i32>(rows)?;
+        let fallback = b.zeros::<i32>(rows)?;
+        let cand_id = b.zeros::<i32>(rows * 8192)?;
+        let cand_u = b.zeros::<u32>(rows * 8192)?;
+
+        let mut h_q = vec![0.0f32; rows * 4 * 128];
+        let mut h_pool = vec![0u8; nb * 72];
+        let mut x = 0xCAFE_BABE_1234_5678u64;
+        let mut next_u = || -> u64 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        for v in &mut h_q { *v = (((next_u() & 0xFFFF) as f32) / 32768.0) - 1.0; }
+        for b_i in 0..nb {
+            for k in 0..64 { h_pool[b_i * 64 + k] = (next_u() & 0xFF) as u8; }
+            for g_i in 0..4 {
+                // fp16 0.25 = 0x3400
+                let off = nb * 64 + (b_i * 4 + g_i) * 2;
+                h_pool[off] = 0x00;
+                h_pool[off + 1] = 0x34;
+            }
+        }
+        b.put(&h_q, &q, 0)?;
+        b.put(&h_pool, &pool, 0)?;
+        b.put(&[pos as i32, 0, (pos + 1) as i32, 0, (pos + 2) as i32, 0], &step, 0)?;
+
+        // Warmup + correctness check (verify qsa_score_q4_dec matches prefill qsa_score_q4 bit-for-bit!)
+        let score_pref = b.zeros::<f32>(rows * nb)?;
+        b.qsa_select_q4(q.addr(), pool.addr(), score_ref.addr(), sel_ref.addr(), 0, step.addr(), 0, rows, nb, top, sst, 0)?;
+        b.qsa_select_q4_fast(q.addr(), pool.addr(), score_fast.addr(), sel_fast.addr(), 0, step.addr(), 0, rows, nb, top, sst, 0, ghist.addr(), lo_thr.addr(), cand_cnt.addr(), fallback.addr(), cand_id.addr(), cand_u.addr())?;
+        // Invoke prefill qsa_score_q4 directly on the same 3 rows to confirm 100% bit-exact score parity.
+        {
+            use cudarc::driver::{LaunchConfig, PushKernelArg};
+            let f_pref = g.f("qsa_score_q4");
+            let q_a = q.addr();
+            let p_a = pool.addr();
+            let s_a = score_pref.addr();
+            let z_a = 0u64;
+            let st_a = step.addr();
+            let r0_i = 0i32;
+            let rows_i = rows as i32;
+            let nb_i = nb as i32;
+            let top_i = top as i32;
+            unsafe {
+                let mut lb = g.stream.launch_builder(f_pref);
+                lb.arg(&q_a).arg(&p_a).arg(&s_a).arg(&z_a).arg(&st_a).arg(&r0_i).arg(&rows_i).arg(&nb_i).arg(&top_i);
+                lb.launch(LaunchConfig { grid_dim: (136, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+            }
+        }
+        b.sync()?;
+        for r in 0..rows {
+            let sr = b.get::<f32>(&score_ref, r * nb, nb)?;
+            let sp = b.get::<f32>(&score_pref, r * nb, nb)?;
+            let valid = (pos + r + 1) / 4;
+            for i in 0..valid {
+                assert_eq!(sr[i].to_bits(), sp[i].to_bits(), "qsa_score_q4_dec bit mismatch vs prefill row={r} b={i}: dec={} pref={}", sr[i], sp[i]);
+            }
+            let a = b.get::<i32>(&sel_ref, r * sst, sst)?;
+            let got = b.get::<i32>(&sel_fast, r * sst, sst)?;
+            let n = a[0] as usize;
+            assert_eq!(a[..=n], got[..=n], "fused q4 sel mismatch on row {r}");
+        }
+
+        let iters = 20;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            b.qsa_select_q4(q.addr(), pool.addr(), score_ref.addr(), sel_ref.addr(), 0, step.addr(), 0, rows, nb, top, sst, 0)?;
+        }
+        b.sync()?;
+        let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            b.qsa_select_q4_fast(q.addr(), pool.addr(), score_fast.addr(), sel_fast.addr(), 0, step.addr(), 0, rows, nb, top, sst, 0, ghist.addr(), lo_thr.addr(), cand_cnt.addr(), fallback.addr(), cand_id.addr(), cand_u.addr())?;
+        }
+        b.sync()?;
+        let fast_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("QSA_Q4_1M_MICRO: classic={ref_us:.1} us/call | fused_fast={fast_us:.1} us/call | speedup={:.2}x", ref_us / fast_us);
+        Ok(())
     }
 
     /// M1-T7/M2-T3, CPU-only: the per-family dynamic shared memory a launch can ask for, from the launcher's tile
@@ -2898,6 +3109,75 @@ mod tests {
             let rel = max_abs / max_ref.max(1.0);
             eprintln!("attn_prefill_{hd} outlier={outlier}: max_abs={max_abs:.6e}, rel={rel:.6e} (max_ref={max_ref:.3})");
             assert!(rel < 2e-3, "precision drift too high for hd={hd} outlier={outlier}: max_abs={max_abs}, rel={rel}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qsa_q4_tracks_q8_topk() -> anyhow::Result<()> {
+        use crate::backend::Backend;
+        let g = super::Gpu::new(0).expect("CUDA GPU/NVRTC init failed");
+        let b: &dyn Backend = &g;
+        let qsa_d = 128usize;
+        let qsa_h = 16usize;
+        let nbs = 1024usize;
+        let t = nbs * 4;
+        let top = 128usize;
+        let rows = 2usize;
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as u32) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut ik_host = vec![0.0f32; t * qsa_d];
+        for (i, v) in ik_host.iter_mut().enumerate() {
+            let blk = i / (4 * qsa_d);
+            let boost = if blk % 13 == 0 { 2.5 } else { 1.0 };
+            *v = next_f() * boost;
+        }
+        let mut q_host = vec![0.0f32; rows * qsa_h * qsa_d];
+        for v in &mut q_host { *v = next_f(); }
+        let w_host = vec![1.0f32; qsa_d];
+
+        let ik = b.zeros::<f32>(ik_host.len())?;
+        let q = b.zeros::<f32>(q_host.len())?;
+        let w = b.zeros::<f32>(qsa_d)?;
+        let ring8 = b.zeros::<f32>(32 * qsa_d)?;
+        let ring4 = b.zeros::<f32>(32 * qsa_d)?;
+        let pool8 = b.zeros::<u8>(nbs * (qsa_d + 4))?;
+        let pool4 = b.zeros::<u8>(nbs * 72)?;
+        let score8 = b.zeros::<f32>(rows * nbs)?;
+        let score4 = b.zeros::<f32>(rows * nbs)?;
+        let step = b.zeros::<i32>(2)?;
+
+        b.put(&ik_host, &ik, 0)?;
+        b.put(&q_host, &q, 0)?;
+        b.put(&w_host, &w, 0)?;
+        b.put(&[0i32, 0], &step, 0)?;
+        b.qsa_pool_q8(ik.addr(), ring8.addr(), pool8.addr(), w.addr(), step.addr(), t, 64, 10000.0, 1e-6, nbs)?;
+        b.qsa_pool_q4(ik.addr(), ring4.addr(), pool4.addr(), w.addr(), step.addr(), t, 64, 10000.0, 1e-6, nbs)?;
+
+        b.put(&[(t - rows) as i32, 0], &step, 0)?;
+        b.qsa_select_q8(q.addr(), pool8.addr(), score8.addr(), 0, 0, step.addr(), 0, rows, nbs, top, 0, 0)?;
+        b.qsa_select_q4(q.addr(), pool4.addr(), score4.addr(), 0, 0, step.addr(), 0, rows, nbs, top, 0, 0)?;
+        b.sync()?;
+
+        for r in 0..rows {
+            let s8 = b.get::<f32>(&score8, r * nbs, nbs)?;
+            let s4 = b.get::<f32>(&score4, r * nbs, nbs)?;
+            let nb = ((t - rows + r) + 1) / 4;
+            for i in 0..nb {
+                assert!(s4[i].is_finite() && s4[i] >= 0.0, "bad q4 score row={r} i={i}: {}", s4[i]);
+            }
+            let mut idx8: Vec<usize> = (0..nb).collect();
+            let mut idx4: Vec<usize> = (0..nb).collect();
+            idx8.sort_by(|&a, &b| s8[b].total_cmp(&s8[a]).then(a.cmp(&b)));
+            idx4.sort_by(|&a, &b| s4[b].total_cmp(&s4[a]).then(a.cmp(&b)));
+            let set8: std::collections::HashSet<usize> = idx8[..top].iter().copied().collect();
+            let overlap = idx4[..top].iter().filter(|i| set8.contains(i)).count();
+            let recall = overlap as f64 / top as f64;
+            eprintln!("qsa_q4_tracks_q8_topk row={r}: overlap={overlap}/{top} ({:.1}%)", recall * 100.0);
+            assert!(recall >= 0.85, "Q4 recall too low on row {r}: {recall:.3}");
         }
         Ok(())
     }

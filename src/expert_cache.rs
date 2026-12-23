@@ -98,7 +98,7 @@ impl ExpertCache {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
-        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+        let max_pool_full_bytes: usize = gpu.max_expert_pool_bytes();
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
         let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
         for il in 0..n_layers {
@@ -112,7 +112,7 @@ impl ExpertCache {
             }
             let pid = pool_specs
                 .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+                .position(|&(sb, cnt)| sb == off && (cnt + n).saturating_mul(off) <= max_pool_full_bytes)
                 .unwrap_or_else(|| {
                     pool_specs.push((off, 0));
                     pool_specs.len() - 1

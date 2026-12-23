@@ -6929,6 +6929,547 @@ extern "C" __global__ void qsa_score_q8(const float* q, const signed char* pool,
     }
 }
 
+// ---- Multi-CTA exact QSA select (11-bit top histogram -> compact <= 8192 candidates -> exact tie-break + sort) ----
+
+__device__ __forceinline__ void qsa_bitonic_sort_asc(int* ids, int n) {
+    // n must be a power of 2 <= 1024; callers pad unused slots with 0x7fffffff.
+    int tid = threadIdx.x;
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < n) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    int a = ids[tid], b = ids[ixj];
+                    bool up = ((tid & k) == 0);
+                    if ((a > b) == up) { ids[tid] = b; ids[ixj] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ void qsa_select_classic(const float* score, int* sel, unsigned* mask, int pos, int nb, int r, int nbs, int top, int sst, int mw) {
+    int tid = threadIdx.x;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;
+    sel += (size_t)r * sst; mask += (size_t)r * mw;
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    if (mw) {
+        for (int i = tid; i < mw; i += blockDim.x) mask[i] = 0;
+        __syncthreads();
+    }
+    int cs = (nb + blockDim.x - 1) / blockDim.x, i0 = min(nb, tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
+    for (int i = i0; i < i1; i++) { gt += u[i] > thr; eq += u[i] == thr; }
+    gt = block_scan(gt, &tg);
+    eq = block_scan(eq, &te);
+    for (int i = i0; i < i1; i++) {
+        bool take = u[i] > thr || (u[i] == thr && eq < kk);
+        if (take) {
+            int o = gt + min(eq, kk);
+            if (mw) atomicOr(&mask[i >> 5], 1u << (i & 31));
+            else for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * i + m;
+        }
+        gt += u[i] > thr; eq += u[i] == thr;
+    }
+    if (mw) { if (tid == 0) atomicOr(&mask[nb >> 5], 1u << (nb & 31)); }
+    else {
+        for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+        if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) qsa_hist_11(const float* score, unsigned* ghist, const int* step, int r0, int nbs, int top) {
+    int r = blockIdx.y, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
+    if (nb <= top) return;
+    __shared__ unsigned sh[2048];
+    for (int i = tid; i < 2048; i += 256) sh[i] = 0u;
+    __syncthreads();
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;
+    int stride = gridDim.x * 256;
+    for (int i = blockIdx.x * 256 + tid; i < nb; i += stride) {
+        unsigned v = u[i];
+        if (v > 0u) atomicAdd(&sh[(v >> 20) & 2047u], 1u);
+    }
+    __syncthreads();
+    unsigned* dst = ghist + (size_t)r * 2048;
+    for (int i = tid; i < 2048; i += 256) {
+        unsigned c = sh[i];
+        if (c > 0u) atomicAdd(&dst[i], c);
+    }
+}
+
+extern "C" __global__ void qsa_hist_thresh(const unsigned* ghist, unsigned* lo_thr, int* cand_cnt, int* fallback, const int* step, int r0, int top) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4;
+    if (threadIdx.x != 0) return;
+    if (nb <= top) { fallback[r] = 0; cand_cnt[r] = 0; lo_thr[r] = 0; return; }
+    const unsigned* h = ghist + (size_t)r * 2048;
+    unsigned sum = 0;
+    int b_thr = -1;
+    for (int b = 2047; b >= 0; b--) {
+        sum += h[b];
+        if (sum >= (unsigned)top) { b_thr = b; break; }
+    }
+    if (b_thr < 0 || sum > 8192u) {
+        fallback[r] = 1;
+        lo_thr[r] = 0;
+    } else {
+        fallback[r] = 0;
+        lo_thr[r] = (unsigned)b_thr << 20;
+    }
+    cand_cnt[r] = 0;
+}
+
+extern "C" __global__ void __launch_bounds__(256) qsa_compact_cand(
+    const float* score, const unsigned* lo_thr, int* cand_cnt, int* fallback, int* cand_id, unsigned* cand_u,
+    const int* step, int r0, int nbs, int top) {
+    int r = blockIdx.y, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
+    if (nb <= top || fallback[r] != 0) return;
+    unsigned thr = lo_thr[r];
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;
+    int* dst_id = cand_id + (size_t)r * 8192;
+    unsigned* dst_u = cand_u + (size_t)r * 8192;
+    int lane = tid & 31;
+    // Fast aligned uint4 path: 16-byte coalesced loads, zero CTA barriers, pure warp ballot compaction.
+    if ((((size_t)u) & 15u) == 0) {
+        int nb4 = nb >> 2;
+        const uint4* u4 = (const uint4*)u;
+        int stride4 = gridDim.x * 256;
+        for (int idx4 = blockIdx.x * 256 + tid; idx4 < nb4; idx4 += stride4) {
+            uint4 v4 = __ldg(&u4[idx4]);
+            int b0 = idx4 * 4;
+            unsigned vs[4] = {v4.x, v4.y, v4.z, v4.w};
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                unsigned v = vs[k];
+                bool hit = (v >= thr) && (v > 0u);
+                unsigned mask = __ballot_sync(0xffffffff, hit);
+                if (mask != 0u) {
+                    int wbase = 0;
+                    if (lane == 0) wbase = atomicAdd(&cand_cnt[r], __popc(mask));
+                    wbase = __shfl_sync(0xffffffff, wbase, 0);
+                    if (hit) {
+                        int out = wbase + __popc(mask & ((1u << lane) - 1u));
+                        if (out < 8192) {
+                            dst_id[out] = b0 + k;
+                            dst_u[out] = v;
+                        } else {
+                            fallback[r] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Handle 0..3 trailing elements on block 0, warp 0.
+        if (blockIdx.x == 0 && tid < 32) {
+            int i = (nb4 << 2) + tid;
+            bool hit = (i < nb) && (__ldg(&u[i]) >= thr) && (__ldg(&u[i]) > 0u);
+            unsigned v = (i < nb) ? __ldg(&u[i]) : 0u;
+            unsigned mask = __ballot_sync(0xffffffff, hit);
+            if (mask != 0u) {
+                int wbase = 0;
+                if (lane == 0) wbase = atomicAdd(&cand_cnt[r], __popc(mask));
+                wbase = __shfl_sync(0xffffffff, wbase, 0);
+                if (hit) {
+                    int out = wbase + __popc(mask & ((1u << lane) - 1u));
+                    if (out < 8192) {
+                        dst_id[out] = i;
+                        dst_u[out] = v;
+                    } else {
+                        fallback[r] = 1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Scalar fallback for unaligned rows (zero CTA barriers, pure warp ballot compaction).
+    int stride = gridDim.x * 256;
+    for (int base_i = blockIdx.x * 256; base_i < nb; base_i += stride) {
+        int i = base_i + tid;
+        unsigned v = (i < nb) ? __ldg(&u[i]) : 0u;
+        bool hit = (i < nb) && (v >= thr) && (v > 0u);
+        unsigned mask = __ballot_sync(0xffffffff, hit);
+        if (mask != 0u) {
+            int wbase = 0;
+            if (lane == 0) wbase = atomicAdd(&cand_cnt[r], __popc(mask));
+            wbase = __shfl_sync(0xffffffff, wbase, 0);
+            if (hit) {
+                int out = wbase + __popc(mask & ((1u << lane) - 1u));
+                if (out < 8192) {
+                    dst_id[out] = i;
+                    dst_u[out] = v;
+                } else {
+                    fallback[r] = 1;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) qsa_select_final(
+    const float* score, int* sel, unsigned* mask, const int* step, int r0, int nbs, int top, int sst, int mw,
+    const int* cand_cnt, const int* fallback, const int* cand_id, const unsigned* cand_u) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
+    if (nb <= top) {
+        int* srow = sel + (size_t)r * sst;
+        unsigned* mrow = mask + (size_t)r * mw;
+        if (mw) for (int i = tid; i < mw; i += blockDim.x) mrow[i] = ~0u;
+        else if (tid == 0) srow[0] = -1;
+        return;
+    }
+    int n = cand_cnt[r];
+    if (fallback[r] != 0 || top > 1024 || n < top || n > 8192) {
+        qsa_select_classic(score, sel, mask, pos, nb, r, nbs, top, sst, mw);
+        return;
+    }
+    const int* cid = cand_id + (size_t)r * 8192;
+    const unsigned* cu = cand_u + (size_t)r * 8192;
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += blockDim.x) if ((cu[i] & hi) == thr) atomicAdd(&hist[(cu[i] >> sh) & 255], 1);
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    __shared__ int out_ids[1024];
+    __shared__ int eq_ids[1024];
+    __shared__ int gt_cnt;
+    __shared__ int eq_cnt;
+    if (tid == 0) { gt_cnt = 0; eq_cnt = 0; }
+    __syncthreads();
+    for (int i = tid; i < n; i += blockDim.x) {
+        unsigned v = cu[i];
+        if (v > thr) {
+            int o = atomicAdd(&gt_cnt, 1);
+            if (o < 1024) out_ids[o] = cid[i];
+        } else if (v == thr) {
+            int o = atomicAdd(&eq_cnt, 1);
+            if (o < 1024) eq_ids[o] = cid[i];
+        }
+    }
+    __syncthreads();
+    if (gt_cnt + kk != top || eq_cnt > 1024) {
+        // Rare massive tie bucket inside top-k: delegate cleanly to exact classic select.
+        qsa_select_classic(score, sel, mask, pos, nb, r, nbs, top, sst, mw);
+        return;
+    }
+    if (eq_cnt > kk) {
+        // Guarantee exact "ties to the lower block" ordering regardless of CTA arrival order!
+        int epow = 1;
+        while (epow < eq_cnt) epow <<= 1;
+        if (tid >= eq_cnt && tid < epow) eq_ids[tid] = 0x7fffffff;
+        __syncthreads();
+        qsa_bitonic_sort_asc(eq_ids, epow);
+    }
+    for (int i = tid; i < kk; i += blockDim.x) out_ids[gt_cnt + i] = eq_ids[i];
+    __syncthreads();
+    int tpow = 1;
+    while (tpow < top) tpow <<= 1;
+    if (tid >= top && tid < tpow) out_ids[tid] = 0x7fffffff;
+    __syncthreads();
+    qsa_bitonic_sort_asc(out_ids, tpow);
+
+    int* srow = sel + (size_t)r * sst;
+    unsigned* mrow = mask + (size_t)r * mw;
+    if (mw) {
+        for (int i = tid; i < mw; i += blockDim.x) mrow[i] = 0u;
+        __syncthreads();
+        for (int o = tid; o < top; o += blockDim.x) {
+            int b = out_ids[o];
+            atomicOr(&mrow[b >> 5], 1u << (b & 31));
+        }
+        if (tid == 0) atomicOr(&mrow[nb >> 5], 1u << (nb & 31));
+    } else {
+        for (int o = tid; o < top; o += blockDim.x) {
+            int b = out_ids[o];
+            for (int m = 0; m < 4; m++) srow[1 + 4 * o + m] = 4 * b + m;
+        }
+        for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) srow[1 + 4 * top + p - 4 * nb] = p;
+        if (tid == 0) srow[0] = 4 * top + pos + 1 - 4 * nb;
+    }
+}
+
+// ---- Resident ring window selector for MTP draft layer (zero SSD, zero 1M QSA pool) ----
+extern "C" __global__ void qsa_ring_sel(const int* step, int* sel, int nt, int sst, int cap, int* wpos) {
+    int p0 = step[0];
+    for (int t = threadIdx.x; t < nt; t += blockDim.x) wpos[t] = (p0 + t) % cap;
+    for (int t = 0; t < nt; t++) {
+        int pos = p0 + t;
+        int start = pos + 1 > cap ? pos + 1 - cap : 0;
+        int cnt = pos + 1 - start;
+        if (threadIdx.x == 0) sel[t * sst] = cnt;
+        for (int j = threadIdx.x; j < cnt; j += blockDim.x) {
+            sel[t * sst + 1 + j] = (start + j) % cap;
+        }
+    }
+}
+
+// ---- Compressed INT4 QSA index pool (72 B/block: 64 B packed s4 nibbles + 4 x f16 scales = 1.83x smaller than Q8) ----
+__device__ __forceinline__ float qsa_warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+    return v;
+}
+
+extern "C" __global__ void qsa_pool_q4(const float* ik, float* ring, unsigned char* pool, const float* w,
+                                       const int* step, int t, int n_rot, float base, float eps, int nbs) {
+    int d = threadIdx.x, p0 = step[0], b = p0 / 4 + blockIdx.x;
+    __shared__ float sx[QSA_D];
+    if (4 * b + 4 <= p0 + t) {
+        float x = 0.0f;
+        for (int m = 0; m < 4; m++) {
+            int p = 4 * b + m;
+            x += (p >= p0 ? ik[(size_t)(p - p0) * QSA_D + d] : ring[(p & 31) * QSA_D + d]) / 4.0f;
+        }
+        float ss = block_sum(x * x);
+        sx[d] = x * (1.0f / sqrtf(ss / QSA_D + eps)) * w[d];
+        __syncthreads();
+        int half = n_rot / 2, i = d < half ? d : d - half;
+        float y = sx[d];
+        if (d < n_rot) {
+            double theta = (double)(4 * b) * pow((double)base, -2.0 * i / n_rot);
+            float s = (float)sin(theta), c = (float)cos(theta);
+            y = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
+        }
+        int g = d >> 5, gl = d & 31;
+        float amax = qsa_warp_max(fabsf(y));
+        float sc = amax > 0.0f ? amax / 7.0f : 0.0f;
+        float inv = amax > 0.0f ? 7.0f / amax : 0.0f;
+        int q = (int)roundf(y * inv);
+        q = q < -7 ? -7 : (q > 7 ? 7 : q);
+        int q_hi = __shfl_down_sync(0xffffffff, q, 1);
+        if ((gl & 1) == 0) {
+            pool[(size_t)b * 64 + g * 16 + (gl >> 1)] = (unsigned char)((q & 0xF) | ((q_hi & 0xF) << 4));
+        }
+        if (gl == 0) {
+            u16* scales = (u16*)(pool + (size_t)nbs * 64);
+            scales[(size_t)b * 4 + g] = f2h(sc);
+        }
+    }
+    if (blockIdx.x == 0)
+        for (int p = max(p0, p0 + t - 32); p < p0 + t; p++)
+            ring[(p & 31) * QSA_D + d] = ik[(size_t)(p - p0) * QSA_D + d];
+}
+
+extern "C" __global__ void __launch_bounds__(512) qsa_score_q4_dec(
+    const float* q, const unsigned char* pool, float* score, unsigned* ghist,
+    const int* step, int r0, int rows, int nbs, int top) {
+    __shared__ int sq8_eo[3 * QSA_H * 4 * 8];
+    __shared__ float sqsc[3 * QSA_H * 4];
+    __shared__ unsigned sh_hist[3 * 2048];
+    int r1 = blockIdx.y * 3, n = min(3, rows - r1), p0 = step[0] + r0 + r1;
+    int tid = threadIdx.x, nwarps = blockDim.x >> 5, w = tid >> 5, lane = tid & 31;
+    int nbm = (p0 + n) / 4;
+    if (nbm <= top) return;
+    bool fuse_hist = (ghist != nullptr);
+    if (fuse_hist) {
+        for (int i = tid; i < n * 2048; i += blockDim.x) sh_hist[i] = 0u;
+    }
+    int ngrp = n * QSA_H * 4;
+    for (int grp = w; grp < ngrp; grp += nwarps) {
+        int j = grp / (QSA_H * 4);
+        int rem = grp % (QSA_H * 4);
+        int h = rem >> 2;
+        int g = rem & 3;
+        float qv = q[((size_t)(r1 + j) * QSA_H + h) * QSA_D + g * 32 + lane];
+        float amax = qsa_warp_max(fabsf(qv));
+        float qsc = amax > 0.0f ? amax / 127.0f : 0.0f;
+        float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        int qi = (int)roundf(qv * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        int qb = qi & 0xFF;
+        int e0 = qb;
+        int e1 = __shfl_down_sync(0xffffffff, qb, 2);
+        int e2 = __shfl_down_sync(0xffffffff, qb, 4);
+        int e3 = __shfl_down_sync(0xffffffff, qb, 6);
+        int packed = e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+        if ((lane & 7) == 0) sq8_eo[grp * 8 + (lane >> 3) * 2 + 0] = packed;
+        if ((lane & 7) == 1) sq8_eo[grp * 8 + (lane >> 3) * 2 + 1] = packed;
+        if (lane == 0) sqsc[grp] = qsc;
+    }
+    __syncthreads();
+    const u16* scales = (const u16*)(pool + (size_t)nbs * 64);
+    const float inv_sqrt_d = 1.0f / sqrtf((float)QSA_D);
+    int blk_w = lane >> 2;
+    int g = lane & 3;
+    int cta_blks = nwarps * 8;
+    int nb0 = (p0 + 1) / 4;
+    int nb1 = (n > 1) ? (p0 + 2) / 4 : 0;
+    int nb2 = (n > 2) ? (p0 + 3) / 4 : 0;
+    int nbs_arr[3] = {nb0, nb1, nb2};
+    for (int b_base = blockIdx.x * cta_blks + w * 8; b_base < nbm; b_base += gridDim.x * cta_blks) {
+        int b = b_base + blk_w;
+        int k8[8];
+        float ksc = 0.0f;
+        if (b < nbm) {
+            uint4 pk = __ldg((const uint4*)(pool + (size_t)b * 64 + g * 16));
+            unsigned us[4] = {pk.x, pk.y, pk.z, pk.w};
+            #pragma unroll
+            for (int p = 0; p < 4; p++) {
+                unsigned e = us[p] & 0x0F0F0F0Fu;
+                unsigned o = (us[p] >> 4) & 0x0F0F0F0Fu;
+                k8[p * 2 + 0] = (int)(e | ((e & 0x08080808u) * 30u));
+                k8[p * 2 + 1] = (int)(o | ((o & 0x08080808u) * 30u));
+            }
+            ksc = h2f(__ldg(&scales[(size_t)b * 4 + g]));
+        } else {
+            #pragma unroll
+            for (int t = 0; t < 8; t++) k8[t] = 0;
+        }
+        #pragma unroll
+        for (int j = 0; j < 3; j++) {
+            if (j >= n) break;
+            int nb = nbs_arr[j];
+            if (nb <= top) continue;
+            float s = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < QSA_H; h++) {
+                int grp = (j * QSA_H + h) * 4 + g;
+                const int* qp = &sq8_eo[grp * 8];
+                int dot_g = 0;
+                #pragma unroll
+                for (int t = 0; t < 8; t++) {
+#if !STRATA_HIP
+                    dot_g = __dp4a(qp[t], k8[t], dot_g);
+#else
+                    int qa = qp[t], ka = k8[t];
+                    dot_g += (int)(signed char)(qa) * (int)(signed char)(ka)
+                           + (int)(signed char)(qa >> 8) * (int)(signed char)(ka >> 8)
+                           + (int)(signed char)(qa >> 16) * (int)(signed char)(ka >> 16)
+                           + (int)(signed char)(qa >> 24) * (int)(signed char)(ka >> 24);
+#endif
+                }
+                float gs = (float)dot_g * sqsc[grp] * ksc;
+                gs += __shfl_xor_sync(0xffffffff, gs, 2);
+                gs += __shfl_xor_sync(0xffffffff, gs, 1);
+                if (g == 0) s += fmaxf(gs, 0.0f);
+            }
+            if (g == 0 && b < nb) {
+                float out_s = s * inv_sqrt_d;
+                score[(size_t)(r1 + j) * nbs + b] = out_s;
+                if (fuse_hist) {
+                    unsigned u = __float_as_uint(out_s);
+                    if (u > 0u) atomicAdd(&sh_hist[j * 2048 + ((u >> 20) & 2047u)], 1u);
+                }
+            }
+        }
+    }
+    if (fuse_hist) {
+        __syncthreads();
+        for (int j = 0; j < n; j++) {
+            unsigned* dst = ghist + (size_t)(r1 + j) * 2048;
+            for (int i = tid; i < 2048; i += blockDim.x) {
+                unsigned c = sh_hist[j * 2048 + i];
+                if (c > 0u) atomicAdd(&dst[i], c);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) qsa_score_q4(
+    const float* q, const unsigned char* pool, float* score, unsigned* ghist,
+    const int* step, int r0, int rows, int nbs, int top) {
+    (void)ghist;
+    __shared__ int sq8[8 * QSA_H * 32];
+    __shared__ float sqsc[8 * QSA_H * 4];
+    int r1 = blockIdx.y * 8, n = min(8, rows - r1), p0 = step[0] + r0 + r1;
+    int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    int nbm = (p0 + n) / 4;
+    if (nbm <= top) return;
+    int ngrp = n * QSA_H * 4;
+    for (int grp = w; grp < ngrp; grp += 8) {
+        int j = grp / (QSA_H * 4);
+        int rem = grp % (QSA_H * 4);
+        int h = rem >> 2;
+        int g = rem & 3;
+        float qv = q[((size_t)(r1 + j) * QSA_H + h) * QSA_D + g * 32 + lane];
+        float amax = qsa_warp_max(fabsf(qv));
+        float qsc = amax > 0.0f ? amax / 127.0f : 0.0f;
+        float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        int qi = (int)roundf(qv * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        int q0 = qi & 0xFF;
+        int q1 = __shfl_down_sync(0xffffffff, q0, 1);
+        int q2 = __shfl_down_sync(0xffffffff, q0, 2);
+        int q3 = __shfl_down_sync(0xffffffff, q0, 3);
+        if ((lane & 3) == 0) {
+            sq8[grp * 8 + (lane >> 2)] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        if (lane == 0) sqsc[grp] = qsc;
+    }
+    __syncthreads();
+    const u16* scales = (const u16*)(pool + (size_t)nbs * 64);
+    const float inv_sqrt_d = 1.0f / sqrtf((float)QSA_D);
+    int g = lane >> 3, gl = lane & 7;
+
+    // General prefill path (uses shared sq8/sqsc with 2-shuffle group reduction, zero sh_hist SMEM).
+    for (int b = blockIdx.x * 8 + w; b < nbm; b += gridDim.x * 8) {
+        u16 pk = __ldg((const u16*)(pool + (size_t)b * 64 + g * 16 + gl * 2));
+        int b0 = (((int)(pk & 0xF)) << 28) >> 28;
+        int b1 = (((int)((pk >> 4) & 0xF)) << 28) >> 28;
+        int b2 = (((int)((pk >> 8) & 0xF)) << 28) >> 28;
+        int b3 = (((int)((pk >> 12) & 0xF)) << 28) >> 28;
+        int k4 = (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+        float ksc = 0.0f;
+        if (gl == 0) ksc = h2f(__ldg(&scales[(size_t)b * 4 + g]));
+        ksc = __shfl_sync(0xffffffff, ksc, g * 8);
+        for (int j = 0; j < n; j++) {
+            int nb = (p0 + j + 1) / 4;
+            if (nb <= top || b >= nb) continue;
+            float s = 0.0f;
+            for (int h = 0; h < QSA_H; h++) {
+                int grp = (j * QSA_H + h) * 4 + g;
+                int q4 = sq8[grp * 8 + gl];
+#if !STRATA_HIP
+                int dot_g = __dp4a(q4, k4, 0);
+#else
+                int dot_g = (int)(signed char)(q4) * (int)(signed char)(k4)
+                          + (int)(signed char)(q4 >> 8) * (int)(signed char)(k4 >> 8)
+                          + (int)(signed char)(q4 >> 16) * (int)(signed char)(k4 >> 16)
+                          + (int)(signed char)(q4 >> 24) * (int)(signed char)(k4 >> 24);
+#endif
+                dot_g += __shfl_xor_sync(0xffffffff, dot_g, 4);
+                dot_g += __shfl_xor_sync(0xffffffff, dot_g, 2);
+                dot_g += __shfl_xor_sync(0xffffffff, dot_g, 1);
+                float gs = (gl == 0) ? ((float)dot_g * sqsc[grp] * ksc) : 0.0f;
+                gs += __shfl_xor_sync(0xffffffff, gs, 16);
+                gs += __shfl_xor_sync(0xffffffff, gs, 8);
+                if (lane == 0) s += fmaxf(gs, 0.0f);
+            }
+            if (lane == 0) score[(size_t)(r1 + j) * nbs + b] = s * inv_sqrt_d;
+        }
+    }
+}
+
 extern "C" __global__ void kv_store_paged(const float* k, const float* v, u16* kc, u16* vc,
                                           int n, int total, const int* phys_pos, int hd) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
