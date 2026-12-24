@@ -2705,7 +2705,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             return reply(json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}), "400 Bad Request");
                         }
                         Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
+                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store, max-age=0\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -5235,14 +5235,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             smp.dry_allowed = req.dry_allowed_length.unwrap_or(smp.dry_allowed);
             if smp.dry_mult > 0.0 { smp.dry_breakers = dry_breakers(tok, name); }
             smp.tool_tags = tok.token_id("<tool_call>").zip(tok.token_id("</tool_call>")).map(|(a, b)| (a as usize, b as usize));
-            say!("sampling: temp={} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.top_k, smp.top_p, smp.min_p,
-                smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed);
+            let no_limit = std::env::var_os("STRATA_NO_OUTPUT_LIMIT").is_some();
+            let req_max = if no_limit { None } else { req.max_tokens };
+            let n = room(e, ids.len(), req_max.unwrap_or(usize::MAX).min(s.max_tokens));
+            say!("sampling: temp={} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{} max_tok={}", smp.temp, smp.top_k, smp.top_p, smp.min_p,
+                smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed,
+                req_max.map_or_else(|| "unlimited".into(), |x| x.to_string()));
             if req.seed.is_some() { smp.rng = seed(req.seed); }
             smp.limit = match rusting_strata::grammar::Constraint::new(&req, tok) {
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
@@ -5369,6 +5372,20 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             })();
             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
             term::server_quality(hits(r), draft_counts);
+            // Persist expert routing counts periodically so Windows kills still refine the PC profile.
+            if let Runner::Gpu(g) = r {
+                let save_every: usize = std::env::var("STRATA_SAVE_PROFILE_EVERY")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(10);
+                if save_every > 0 && (i + 1) % save_every == 0 {
+                    for p in g.parts() {
+                        if let Some(c) = &p.cache {
+                            let _ = c.save_profile();
+                        }
+                    }
+                }
+            }
             {
                 let mut st = s.stats.lock().unwrap();
                 if busy { st.busy -= 1; }

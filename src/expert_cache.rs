@@ -392,7 +392,14 @@ impl ExpertCache {
             .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
         let all = profile_update(&existing, self.n_expert, &self.long, &moe);
-        std::fs::write(profile, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
+        let bytes: Vec<u8> = all.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let tmp = profile.with_extension("f32.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        if std::fs::rename(&tmp, profile).is_err() {
+            // Windows rename may fail if target exists across race; replace cleanly.
+            let _ = std::fs::remove_file(profile);
+            std::fs::rename(&tmp, profile)?;
+        }
         Ok(())
     }
 }

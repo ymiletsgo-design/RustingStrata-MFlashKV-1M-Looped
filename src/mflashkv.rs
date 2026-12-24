@@ -1196,6 +1196,13 @@ impl Drop for MFlashKvManager {
         if let Some(h) = self.mb_worker.take() {
             let _ = h.join();
         }
+        if let Ok(mut cache) = self.cb_cache.lock() {
+            for (_, _, ptr) in cache.drain(..) {
+                if ptr != 0 {
+                    unsafe { drop(Box::from_raw(ptr as *mut DecodeCbCtx)) };
+                }
+            }
+        }
     }
 }
 

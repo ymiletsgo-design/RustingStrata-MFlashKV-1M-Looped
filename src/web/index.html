@@ -608,7 +608,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
     </div>
     <div class="row">
-      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
+      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="" placeholder="unlimited"></div>
       <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
     </div>
     <label for="stop">stop strings, one per line (at most 16)</label>
@@ -853,6 +853,7 @@ document.addEventListener('click', e => { for (const l of document.querySelector
 // Sliders show their value next to the label; top_p and top_k at 0 mean "not sent".
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
 const setv = (id, v) => { $(id).value = $(id).type === 'range' && v === '' ? 0 : v; if (SHOW[id]) $(id + '-o').textContent = SHOW[id](Number($(id).value)); };
+if (store.get('maxtok', '') === '4096') store.set('maxtok', '');
 for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
 if (['0', '1'].includes(store.get('think', 'off'))) store.set('think', store.get('think', 'off') === '1' ? 'high' : 'off');   // the old checkbox
 $('think').value = store.get('think', 'off');
@@ -1285,7 +1286,8 @@ function projView(p) {
 
 // Request fields from the settings (or from `get`, such as a preset's values); empty ones are left to the server's flags.
 function sampler(get = id => $(id).value) {
-  const v = id => String(get(id) ?? '').trim(), o = { temperature: Number(v('temp')) || 0, max_tokens: Number(v('maxtok')) || 4096 };
+  const v = id => String(get(id) ?? '').trim(), o = { temperature: Number(v('temp')) || 0 };
+  if (+v('maxtok') > 0 && +v('maxtok') !== 4096) o.max_tokens = Number(v('maxtok'));
   if (+v('topp')) o.top_p = Number(v('topp'));
   if (+v('topk')) o.top_k = Number(v('topk'));
   if (v('seed')) o.seed = Number(v('seed'));
